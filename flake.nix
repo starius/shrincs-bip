@@ -23,6 +23,7 @@
             };
           };
           nativeBuildInputs = [ pkgs.pkg-config ];
+          env.RUSTFLAGS = "-C target-cpu=native -C force-frame-pointers=yes";
           doCheck = true;
           postInstall = ''
             mkdir -p $out/lib $out/include
