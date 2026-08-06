@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use flockroot_shrincs::{BatchProof, BatchStatement, prove_batch, verify_batch};
+use flockroot_shrincs::{
+    BatchProof, BatchStatement, BlockAuthorization, FlockrootBlockProof, prove_batch, prove_block,
+    verify_batch, verify_block,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -22,6 +25,16 @@ enum Command {
     Verify {
         #[arg(long)]
         statements: PathBuf,
+        #[arg(long)]
+        proof: PathBuf,
+    },
+    ProveBlock {
+        #[arg(long)]
+        authorizations: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    VerifyBlock {
         #[arg(long)]
         proof: PathBuf,
     },
@@ -55,6 +68,36 @@ fn main() -> Result<()> {
             let proof: BatchProof = bincode::deserialize(&bytes)?;
             verify_batch(&statements, &proof)?;
             println!("verified {} signatures", statements.len());
+        }
+        Command::ProveBlock {
+            authorizations,
+            output,
+        } => {
+            let bytes = std::fs::read(&authorizations)
+                .with_context(|| format!("read {}", authorizations.display()))?;
+            let authorizations: Vec<BlockAuthorization> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", authorizations.display()))?;
+            let proof = prove_block(&authorizations)?;
+            let encoded = bincode::serialize(&proof)?;
+            std::fs::write(&output, &encoded)
+                .with_context(|| format!("write {}", output.display()))?;
+            println!(
+                "proved {} Flockroot spends: {} proof bytes",
+                authorizations.len(),
+                encoded.len()
+            );
+        }
+        Command::VerifyBlock { proof } => {
+            let bytes =
+                std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
+            let proof: FlockrootBlockProof = bincode::deserialize(&bytes)?;
+            let expected = proof
+                .authorizations
+                .iter()
+                .map(|authorization| (authorization.output_key, authorization.message))
+                .collect::<Vec<_>>();
+            verify_block(&expected, &proof)?;
+            println!("verified {} Flockroot spends", expected.len());
         }
     }
     Ok(())

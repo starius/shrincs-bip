@@ -1,0 +1,264 @@
+use crate::proof::{BatchProof, BatchStatement, prove_batch, verify_batch};
+use crate::shrincs::{ShrincsPublicKey, StatefulSignature};
+use anyhow::{Context, Result, ensure};
+use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, XOnlyPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const PQ_LEAF_VERSION: u8 = 0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlockAuthorization {
+    #[serde(with = "hex32")]
+    pub output_key: [u8; 32],
+    #[serde(with = "hex32")]
+    pub internal_key: [u8; 32],
+    pub public_key: ShrincsPublicKey,
+    #[serde(default, with = "hex32_vec")]
+    pub pq_path: Vec<[u8; 32]>,
+    #[serde(default, with = "optional_hex32")]
+    pub script_root: Option<[u8; 32]>,
+    #[serde(with = "hex32")]
+    pub message: [u8; 32],
+    pub signature: StatefulSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublicAuthorization {
+    #[serde(with = "hex32")]
+    pub output_key: [u8; 32],
+    #[serde(with = "hex32")]
+    pub internal_key: [u8; 32],
+    pub public_key: ShrincsPublicKey,
+    #[serde(default, with = "hex32_vec")]
+    pub pq_path: Vec<[u8; 32]>,
+    #[serde(default, with = "optional_hex32")]
+    pub script_root: Option<[u8; 32]>,
+    #[serde(with = "hex32")]
+    pub message: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlockrootBlockProof {
+    pub version: u8,
+    pub authorizations: Vec<PublicAuthorization>,
+    pub shrincs_proof: BatchProof,
+}
+
+pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlockProof> {
+    ensure!(
+        !authorizations.is_empty(),
+        "empty Flockroot authorization batch"
+    );
+    let mut public = Vec::with_capacity(authorizations.len());
+    let mut statements = Vec::with_capacity(authorizations.len());
+    for authorization in authorizations {
+        validate_output_opening(
+            &authorization.output_key,
+            &authorization.internal_key,
+            &authorization.public_key,
+            &authorization.pq_path,
+            authorization.script_root.as_ref(),
+        )?;
+        public.push(PublicAuthorization {
+            output_key: authorization.output_key,
+            internal_key: authorization.internal_key,
+            public_key: authorization.public_key.clone(),
+            pq_path: authorization.pq_path.clone(),
+            script_root: authorization.script_root,
+            message: authorization.message,
+        });
+        statements.push(BatchStatement {
+            public_key: authorization.public_key.clone(),
+            message: authorization.message.to_vec(),
+            signature: authorization.signature.clone(),
+        });
+    }
+    let shrincs_proof = prove_batch(&statements)?;
+    Ok(FlockrootBlockProof {
+        version: 0,
+        authorizations: public,
+        shrincs_proof,
+    })
+}
+
+pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockProof) -> Result<()> {
+    ensure!(proof.version == 0, "unsupported Flockroot proof version");
+    ensure!(
+        expected.len() == proof.authorizations.len(),
+        "Flockroot statement count mismatch"
+    );
+    let mut statements = Vec::with_capacity(expected.len());
+    for ((expected_key, expected_message), authorization) in
+        expected.iter().zip(&proof.authorizations)
+    {
+        ensure!(
+            expected_key == &authorization.output_key,
+            "Flockroot output key mismatch"
+        );
+        ensure!(
+            expected_message == &authorization.message,
+            "Flockroot sighash mismatch"
+        );
+        validate_output_opening(
+            &authorization.output_key,
+            &authorization.internal_key,
+            &authorization.public_key,
+            &authorization.pq_path,
+            authorization.script_root.as_ref(),
+        )?;
+        statements.push(BatchStatement {
+            public_key: authorization.public_key.clone(),
+            message: authorization.message.to_vec(),
+            signature: StatefulSignature { bytes: Vec::new() },
+        });
+    }
+    verify_batch(&statements, &proof.shrincs_proof)
+}
+
+pub fn derive_output_key(
+    internal_key: &[u8; 32],
+    public_key: &ShrincsPublicKey,
+    pq_path: &[[u8; 32]],
+    script_root: Option<&[u8; 32]>,
+) -> Result<[u8; 32]> {
+    let secp = Secp256k1::verification_only();
+    let xonly =
+        XOnlyPublicKey::from_byte_array(*internal_key).context("invalid Flockroot internal key")?;
+    let internal = PublicKey::from_x_only_public_key(xonly, Parity::Even);
+    let pq_root = pq_root(public_key, pq_path);
+    let hybrid_tweak = scalar_from_hash(tagged_hash(
+        "Flockroot/HybridTweak",
+        &[internal_key.as_slice(), pq_root.as_slice()].concat(),
+    ))?;
+    let hybrid = internal
+        .add_exp_tweak(&secp, &hybrid_tweak)
+        .context("invalid hybrid tweak")?;
+    let (hybrid_xonly, _) = hybrid.x_only_public_key();
+
+    let mut tap_tweak_input = hybrid_xonly.serialize().to_vec();
+    if let Some(root) = script_root {
+        tap_tweak_input.extend_from_slice(root);
+    }
+    let tap_tweak = scalar_from_hash(tagged_hash("TapTweak", &tap_tweak_input))?;
+    let output = PublicKey::from_x_only_public_key(hybrid_xonly, Parity::Even)
+        .add_exp_tweak(&secp, &tap_tweak)
+        .context("invalid TapTweak")?;
+    Ok(output.x_only_public_key().0.serialize())
+}
+
+pub fn pq_root(public_key: &ShrincsPublicKey, path: &[[u8; 32]]) -> [u8; 32] {
+    let mut leaf = Vec::with_capacity(1 + 48);
+    leaf.push(PQ_LEAF_VERSION);
+    leaf.extend_from_slice(&public_key.to_bytes());
+    let mut root = tagged_hash("Flockroot/PQLeaf", &leaf);
+    for sibling in path {
+        let (left, right) = if root <= *sibling {
+            (root, *sibling)
+        } else {
+            (*sibling, root)
+        };
+        root = tagged_hash(
+            "Flockroot/PQBranch",
+            &[left.as_slice(), right.as_slice()].concat(),
+        );
+    }
+    root
+}
+
+fn validate_output_opening(
+    output_key: &[u8; 32],
+    internal_key: &[u8; 32],
+    public_key: &ShrincsPublicKey,
+    pq_path: &[[u8; 32]],
+    script_root: Option<&[u8; 32]>,
+) -> Result<()> {
+    ensure!(
+        derive_output_key(internal_key, public_key, pq_path, script_root)? == *output_key,
+        "Flockroot output opening does not match the witness program"
+    );
+    Ok(())
+}
+
+fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
+    let tag_hash = Sha256::digest(tag.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
+    hasher.update(message);
+    hasher.finalize().into()
+}
+
+fn scalar_from_hash(hash: [u8; 32]) -> Result<Scalar> {
+    Scalar::from_be_bytes(hash).map_err(|_| anyhow::anyhow!("tweak exceeds curve order"))
+}
+
+mod hex32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let value = String::deserialize(deserializer)?;
+        let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+        bytes.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+        })
+    }
+}
+
+mod optional_hex32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_some(&hex::encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        let value = Option::<String>::deserialize(deserializer)?;
+        value
+            .map(|value| {
+                let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+                bytes.try_into().map_err(|v: Vec<u8>| {
+                    serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+                })
+            })
+            .transpose()
+    }
+}
+
+mod hex32_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[[u8; 32]], serializer: S) -> Result<S::Ok, S::Error> {
+        values
+            .iter()
+            .map(hex::encode)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<[u8; 32]>, D::Error> {
+        Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .map(|value| {
+                let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+                bytes.try_into().map_err(|v: Vec<u8>| {
+                    serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+                })
+            })
+            .collect()
+    }
+}

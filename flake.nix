@@ -24,6 +24,13 @@
           };
           nativeBuildInputs = [ pkgs.pkg-config ];
           doCheck = true;
+          postInstall = ''
+            mkdir -p $out/lib $out/include
+            staticlib=$(find target -path '*/release/libflockroot_shrincs.a' -print -quit)
+            test -n "$staticlib"
+            cp "$staticlib" $out/lib/
+            cp include/flockroot.h $out/include/
+          '';
         };
 
         devShells.default = pkgs.mkShell {
