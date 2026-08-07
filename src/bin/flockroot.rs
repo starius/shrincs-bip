@@ -37,6 +37,8 @@ enum Command {
     },
     VerifyBlock {
         #[arg(long)]
+        authorizations: PathBuf,
+        #[arg(long)]
         proof: PathBuf,
     },
     InspectBlock {
@@ -55,7 +57,7 @@ fn read_statements(path: &PathBuf) -> Result<Vec<BatchStatement>> {
 }
 
 fn encoded_size<T: Serialize>(value: &T) -> Result<usize> {
-    Ok(bincode::serialize(value)?.len())
+    Ok(flockroot_shrincs::wire::encode(value)?.len())
 }
 
 fn main() -> Result<()> {
@@ -65,7 +67,7 @@ fn main() -> Result<()> {
         Command::Prove { statements, output } => {
             let statements = read_statements(&statements)?;
             let proof = prove_batch(&statements)?;
-            let encoded = bincode::serialize(&proof)?;
+            let encoded = flockroot_shrincs::wire::encode(&proof)?;
             std::fs::write(&output, &encoded)
                 .with_context(|| format!("write {}", output.display()))?;
             println!(
@@ -79,7 +81,7 @@ fn main() -> Result<()> {
             let statements = read_statements(&statements)?;
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
-            let proof: BatchProof = bincode::deserialize(&bytes)?;
+            let proof: BatchProof = flockroot_shrincs::wire::decode(&bytes)?;
             verify_batch(&statements, &proof)?;
             println!("verified {} signatures", statements.len());
         }
@@ -92,7 +94,7 @@ fn main() -> Result<()> {
             let authorizations: Vec<BlockAuthorization> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", authorizations.display()))?;
             let proof = prove_block(&authorizations)?;
-            let encoded = bincode::serialize(&proof)?;
+            let encoded = flockroot_shrincs::wire::encode(&proof)?;
             std::fs::write(&output, &encoded)
                 .with_context(|| format!("write {}", output.display()))?;
             println!(
@@ -101,12 +103,18 @@ fn main() -> Result<()> {
                 encoded.len()
             );
         }
-        Command::VerifyBlock { proof } => {
+        Command::VerifyBlock {
+            authorizations,
+            proof,
+        } => {
+            let bytes = std::fs::read(&authorizations)
+                .with_context(|| format!("read {}", authorizations.display()))?;
+            let authorizations: Vec<BlockAuthorization> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", authorizations.display()))?;
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
-            let proof: FlockrootBlockProof = bincode::deserialize(&bytes)?;
-            let expected = proof
-                .authorizations
+            let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
+            let expected = authorizations
                 .iter()
                 .map(|authorization| (authorization.output_key, authorization.message))
                 .collect::<Vec<_>>();
@@ -116,7 +124,7 @@ fn main() -> Result<()> {
         Command::InspectBlock { proof } => {
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
-            let proof: FlockrootBlockProof = bincode::deserialize(&bytes)?;
+            let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
             let batch = &proof.shrincs_proof;
             let pcs = &batch.pcs_open;
             let lig = &pcs.ligerito;

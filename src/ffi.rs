@@ -20,7 +20,7 @@ pub unsafe extern "C" fn flockroot_verify_block(
         let Some(expected) = parse_expected(statements) else {
             return false;
         };
-        let Ok(proof) = bincode::deserialize::<FlockrootBlockProof>(proof) else {
+        let Ok(proof) = crate::wire::decode::<FlockrootBlockProof>(proof) else {
             return false;
         };
         verify_block(&expected, &proof).is_ok()

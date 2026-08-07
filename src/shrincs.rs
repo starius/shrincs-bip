@@ -287,30 +287,46 @@ pub fn compress_bytes(h_in: &[u8; 32], block: &[u8; 64]) -> [u8; 32] {
 }
 
 mod hex16 {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(bytes))
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&hex::encode(bytes))
+        } else {
+            bytes.serialize(serializer)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
-        let value = String::deserialize(deserializer)?;
-        let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
-        bytes.try_into().map_err(|v: Vec<u8>| {
-            serde::de::Error::custom(format!("expected 16 bytes, got {}", v.len()))
-        })
+        if deserializer.is_human_readable() {
+            let value = String::deserialize(deserializer)?;
+            let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+            bytes.try_into().map_err(|v: Vec<u8>| {
+                serde::de::Error::custom(format!("expected 16 bytes, got {}", v.len()))
+            })
+        } else {
+            <[u8; 16]>::deserialize(deserializer)
+        }
     }
 }
 
 pub mod hex_vec {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(bytes))
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&hex::encode(bytes))
+        } else {
+            bytes.serialize(serializer)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        hex::decode(value).map_err(serde::de::Error::custom)
+        if deserializer.is_human_readable() {
+            let value = String::deserialize(deserializer)?;
+            hex::decode(value).map_err(serde::de::Error::custom)
+        } else {
+            Vec::<u8>::deserialize(deserializer)
+        }
     }
 }

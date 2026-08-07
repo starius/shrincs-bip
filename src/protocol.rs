@@ -26,16 +26,12 @@ pub struct BlockAuthorization {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PublicAuthorization {
     #[serde(with = "hex32")]
-    pub output_key: [u8; 32],
-    #[serde(with = "hex32")]
     pub internal_key: [u8; 32],
     pub public_key: ShrincsPublicKey,
     #[serde(default, with = "hex32_vec")]
     pub pq_path: Vec<[u8; 32]>,
     #[serde(default, with = "optional_hex32")]
     pub script_root: Option<[u8; 32]>,
-    #[serde(with = "hex32")]
-    pub message: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,12 +57,10 @@ pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlo
             authorization.script_root.as_ref(),
         )?;
         public.push(PublicAuthorization {
-            output_key: authorization.output_key,
             internal_key: authorization.internal_key,
             public_key: authorization.public_key.clone(),
             pq_path: authorization.pq_path.clone(),
             script_root: authorization.script_root,
-            message: authorization.message,
         });
         statements.push(BatchStatement {
             public_key: authorization.public_key.clone(),
@@ -92,16 +86,8 @@ pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockPro
     for ((expected_key, expected_message), authorization) in
         expected.iter().zip(&proof.authorizations)
     {
-        ensure!(
-            expected_key == &authorization.output_key,
-            "Flockroot output key mismatch"
-        );
-        ensure!(
-            expected_message == &authorization.message,
-            "Flockroot sighash mismatch"
-        );
         validate_output_opening(
-            &authorization.output_key,
+            expected_key,
             &authorization.internal_key,
             &authorization.public_key,
             &authorization.pq_path,
@@ -109,7 +95,7 @@ pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockPro
         )?;
         statements.push(BatchStatement {
             public_key: authorization.public_key.clone(),
-            message: authorization.message.to_vec(),
+            message: expected_message.to_vec(),
             signature: StatefulSignature { bytes: Vec::new() },
         });
     }
@@ -194,46 +180,62 @@ fn scalar_from_hash(hash: [u8; 32]) -> Result<Scalar> {
 }
 
 mod hex32 {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(bytes))
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&hex::encode(bytes))
+        } else {
+            bytes.serialize(serializer)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
-        let value = String::deserialize(deserializer)?;
-        let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
-        bytes.try_into().map_err(|v: Vec<u8>| {
-            serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
-        })
+        if deserializer.is_human_readable() {
+            let value = String::deserialize(deserializer)?;
+            let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+            bytes.try_into().map_err(|v: Vec<u8>| {
+                serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+            })
+        } else {
+            <[u8; 32]>::deserialize(deserializer)
+        }
     }
 }
 
 mod optional_hex32 {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(
         value: &Option<[u8; 32]>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(bytes) => serializer.serialize_some(&hex::encode(bytes)),
-            None => serializer.serialize_none(),
+        if serializer.is_human_readable() {
+            match value {
+                Some(bytes) => serializer.serialize_some(&hex::encode(bytes)),
+                None => serializer.serialize_none(),
+            }
+        } else {
+            value.serialize(serializer)
         }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<[u8; 32]>, D::Error> {
-        let value = Option::<String>::deserialize(deserializer)?;
-        value
-            .map(|value| {
-                let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
-                bytes.try_into().map_err(|v: Vec<u8>| {
-                    serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+        if deserializer.is_human_readable() {
+            let value = Option::<String>::deserialize(deserializer)?;
+            value
+                .map(|value| {
+                    let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+                    bytes.try_into().map_err(|v: Vec<u8>| {
+                        serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+                    })
                 })
-            })
-            .transpose()
+                .transpose()
+        } else {
+            Option::<[u8; 32]>::deserialize(deserializer)
+        }
     }
 }
 
@@ -241,24 +243,32 @@ mod hex32_vec {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(values: &[[u8; 32]], serializer: S) -> Result<S::Ok, S::Error> {
-        values
-            .iter()
-            .map(hex::encode)
-            .collect::<Vec<_>>()
-            .serialize(serializer)
+        if serializer.is_human_readable() {
+            values
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .serialize(serializer)
+        } else {
+            values.serialize(serializer)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<[u8; 32]>, D::Error> {
-        Vec::<String>::deserialize(deserializer)?
-            .into_iter()
-            .map(|value| {
-                let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
-                bytes.try_into().map_err(|v: Vec<u8>| {
-                    serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+        if deserializer.is_human_readable() {
+            Vec::<String>::deserialize(deserializer)?
+                .into_iter()
+                .map(|value| {
+                    let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
+                    bytes.try_into().map_err(|v: Vec<u8>| {
+                        serde::de::Error::custom(format!("expected 32 bytes, got {}", v.len()))
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        } else {
+            Vec::<[u8; 32]>::deserialize(deserializer)
+        }
     }
 }

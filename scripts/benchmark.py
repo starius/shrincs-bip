@@ -45,6 +45,8 @@ def main():
             verify_seconds = timed([
                 args.cli,
                 "verify-block",
+                "--authorizations",
+                str(authorization_path),
                 "--proof",
                 str(proof_path),
             ])

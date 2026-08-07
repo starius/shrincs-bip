@@ -1,5 +1,5 @@
-use flockroot_shrincs::BatchStatement;
-use flockroot_shrincs::protocol::{derive_output_key, pq_root};
+use flockroot_shrincs::protocol::{PublicAuthorization, derive_output_key, pq_root};
+use flockroot_shrincs::{BatchStatement, StatefulMetadata, wire};
 
 const GENERATOR_XONLY: [u8; 32] = [
     0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
@@ -41,4 +41,32 @@ fn pq_root_is_order_independent_at_each_branch() {
 fn rejects_invalid_internal_key() {
     let statement = vector();
     assert!(derive_output_key(&[0xff; 32], &statement.public_key, &[], None).is_err());
+}
+
+#[test]
+fn public_proof_data_has_compact_canonical_encoding() {
+    let statement = vector();
+    let authorization = PublicAuthorization {
+        internal_key: GENERATOR_XONLY,
+        public_key: statement.public_key,
+        pq_path: vec![],
+        script_root: None,
+    };
+    assert_eq!(wire::encode(&authorization).unwrap().len(), 89);
+
+    let metadata = StatefulMetadata {
+        leaf_index: 1,
+        counter: 2,
+        leaf_depth: 4,
+        grind_digest: [3; 16],
+    };
+    let mut encoded = wire::encode(&metadata).unwrap();
+    assert_eq!(encoded.len(), 27);
+    assert_eq!(
+        wire::decode::<StatefulMetadata>(&encoded).unwrap(),
+        metadata
+    );
+
+    encoded.push(0);
+    assert!(wire::decode::<StatefulMetadata>(&encoded).is_err());
 }
