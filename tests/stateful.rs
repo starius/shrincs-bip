@@ -1,6 +1,7 @@
 use flockroot_shrincs::BatchStatement;
+use flockroot_shrincs::protocol::pq_root;
 use flockroot_shrincs::shrincs::verify_stateful;
-use flockroot_shrincs::trace::build_stateful_trace;
+use flockroot_shrincs::trace::{build_stateful_committed_trace, build_stateful_trace};
 
 fn vector() -> BatchStatement {
     serde_json::from_str::<Vec<BatchStatement>>(include_str!("stateful-vector.json"))
@@ -43,5 +44,38 @@ fn rejects_tampered_signature() {
             &statement.signature,
         )
         .is_err()
+    );
+}
+
+#[test]
+fn committed_key_trace_hides_the_key_but_binds_its_pq_root() {
+    let statement = vector();
+    let root = pq_root(&statement.public_key, &[]);
+    let prover_trace = build_stateful_committed_trace(
+        &statement.public_key,
+        &root,
+        &statement.message,
+        Some(&statement.signature),
+        None,
+    )
+    .unwrap();
+    let hidden_key = flockroot_shrincs::ShrincsPublicKey {
+        pk_seed: [0; 16],
+        sl_root: [0; 16],
+        sf_root: [0; 16],
+    };
+    let verifier_trace = build_stateful_committed_trace(
+        &hidden_key,
+        &root,
+        &statement.message,
+        None,
+        Some(&prover_trace.metadata),
+    )
+    .unwrap();
+
+    assert_eq!(prover_trace.compressions.len(), 260);
+    assert_eq!(
+        prover_trace.constraints, verifier_trace.constraints,
+        "the committed relation must not depend on the hidden key bytes"
     );
 }

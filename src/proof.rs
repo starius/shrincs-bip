@@ -1,6 +1,8 @@
 use crate::bridge::BridgeSetup;
 use crate::shrincs::{ShrincsPublicKey, StatefulMetadata, StatefulSignature};
-use crate::trace::{TraceResult, WiringConstraint, build_stateful_trace};
+use crate::trace::{
+    TraceResult, WiringConstraint, build_stateful_committed_trace, build_stateful_trace,
+};
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_core::field::F128;
@@ -20,6 +22,55 @@ pub struct BatchStatement {
     #[serde(with = "crate::shrincs::hex_vec")]
     pub message: Vec<u8>,
     pub signature: StatefulSignature,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommittedKeyStatement {
+    pub public_key: ShrincsPublicKey,
+    pub pq_root: [u8; 32],
+    pub message: Vec<u8>,
+    pub signature: StatefulSignature,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommittedKeyPublicStatement {
+    pub pq_root: [u8; 32],
+    pub message: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BatchMode {
+    PublicKey,
+    CommittedKey,
+}
+
+impl BatchMode {
+    fn version(self) -> u8 {
+        match self {
+            Self::PublicKey => 0,
+            Self::CommittedKey => 1,
+        }
+    }
+
+    fn transcript_label(self) -> &'static [u8] {
+        match self {
+            Self::PublicKey => b"flockroot-public-keys-v0",
+            Self::CommittedKey => b"flockroot-committed-keys-v0",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchPublicInput<'a> {
+    public_key: Option<&'a ShrincsPublicKey>,
+    pq_root: Option<&'a [u8; 32]>,
+    message: &'a [u8],
+}
+
+struct BatchProverInput<'a> {
+    public: BatchPublicInput<'a>,
+    public_key: &'a ShrincsPublicKey,
+    signature: &'a StatefulSignature,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,18 +105,64 @@ pub fn prove_batch_with_profile(
     statements: &[BatchStatement],
     profile: LigeritoProfile,
 ) -> Result<BatchProof> {
-    ensure!(!statements.is_empty(), "empty SHRINCS batch");
-    let traces = statements
+    let inputs = statements
         .iter()
-        .map(|statement| {
-            build_stateful_trace(
-                &statement.public_key,
-                &statement.message,
-                Some(&statement.signature),
-                None,
-            )
-            .context("build stateful SHRINCS trace")
+        .map(|statement| BatchProverInput {
+            public: BatchPublicInput {
+                public_key: Some(&statement.public_key),
+                pq_root: None,
+                message: &statement.message,
+            },
+            public_key: &statement.public_key,
+            signature: &statement.signature,
         })
+        .collect::<Vec<_>>();
+    prove_batch_inner(&inputs, BatchMode::PublicKey, profile)
+}
+
+pub(crate) fn prove_committed_key_batch_with_profile(
+    statements: &[CommittedKeyStatement],
+    profile: LigeritoProfile,
+) -> Result<BatchProof> {
+    let inputs = statements
+        .iter()
+        .map(|statement| BatchProverInput {
+            public: BatchPublicInput {
+                public_key: None,
+                pq_root: Some(&statement.pq_root),
+                message: &statement.message,
+            },
+            public_key: &statement.public_key,
+            signature: &statement.signature,
+        })
+        .collect::<Vec<_>>();
+    prove_batch_inner(&inputs, BatchMode::CommittedKey, profile)
+}
+
+fn prove_batch_inner(
+    inputs: &[BatchProverInput<'_>],
+    mode: BatchMode,
+    profile: LigeritoProfile,
+) -> Result<BatchProof> {
+    ensure!(!inputs.is_empty(), "empty SHRINCS batch");
+    let traces = inputs
+        .iter()
+        .map(|input| match input.public.pq_root {
+            Some(root) => build_stateful_committed_trace(
+                input.public_key,
+                root,
+                input.public.message,
+                Some(input.signature),
+                None,
+            ),
+            None => build_stateful_trace(
+                input.public_key,
+                input.public.message,
+                Some(input.signature),
+                None,
+            ),
+        })
+        .map(|trace| trace.context("build stateful SHRINCS trace"))
         .collect::<Result<Vec<_>>>()?;
     let (compressions, constraints, metadata) = combine_traces(&traces)?;
     let compression_count: u32 = compressions
@@ -80,7 +177,8 @@ pub fn prove_batch_with_profile(
     );
 
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
-    bind_public_batch(&mut challenger, statements, &metadata);
+    let public = inputs.iter().map(|input| input.public).collect::<Vec<_>>();
+    bind_public_batch(&mut challenger, &public, &metadata, mode);
 
     let core = flock_prover::prover::prove_fast_core(
         &setup.r1cs,
@@ -126,7 +224,7 @@ pub fn prove_batch_with_profile(
     );
 
     Ok(BatchProof {
-        version: 0,
+        version: mode.version(),
         metadata,
         compression_count,
         commitment: core.commitment,
@@ -146,27 +244,73 @@ pub fn verify_batch_with_profile(
     proof: &BatchProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
+    let inputs = statements
+        .iter()
+        .map(|statement| BatchPublicInput {
+            public_key: Some(&statement.public_key),
+            pq_root: None,
+            message: &statement.message,
+        })
+        .collect::<Vec<_>>();
+    verify_batch_inner(&inputs, BatchMode::PublicKey, proof, profile)
+}
+
+pub(crate) fn verify_committed_key_batch_with_profile(
+    statements: &[CommittedKeyPublicStatement],
+    proof: &BatchProof,
+    profile: LigeritoProfile,
+) -> Result<()> {
+    let inputs = statements
+        .iter()
+        .map(|statement| BatchPublicInput {
+            public_key: None,
+            pq_root: Some(&statement.pq_root),
+            message: &statement.message,
+        })
+        .collect::<Vec<_>>();
+    verify_batch_inner(&inputs, BatchMode::CommittedKey, proof, profile)
+}
+
+fn verify_batch_inner(
+    inputs: &[BatchPublicInput<'_>],
+    mode: BatchMode,
+    proof: &BatchProof,
+    profile: LigeritoProfile,
+) -> Result<()> {
     ensure!(
-        proof.version == 0,
-        "unsupported proof version {}",
-        proof.version
+        proof.version == mode.version(),
+        "wrong proof relation version"
     );
-    ensure!(!statements.is_empty(), "empty SHRINCS batch");
+    ensure!(!inputs.is_empty(), "empty SHRINCS batch");
     ensure!(
-        statements.len() == proof.metadata.len(),
+        inputs.len() == proof.metadata.len(),
         "statement/metadata count mismatch"
     );
 
-    let traces = statements
+    let hidden_key = ShrincsPublicKey {
+        pk_seed: [0; 16],
+        sl_root: [0; 16],
+        sf_root: [0; 16],
+    };
+    let traces = inputs
         .iter()
         .zip(&proof.metadata)
-        .map(|(statement, metadata)| {
-            build_stateful_trace(
-                &statement.public_key,
-                &statement.message,
-                None,
-                Some(metadata),
-            )
+        .map(|(input, metadata)| {
+            match input.pq_root {
+                Some(root) => build_stateful_committed_trace(
+                    &hidden_key,
+                    root,
+                    input.message,
+                    None,
+                    Some(metadata),
+                ),
+                None => build_stateful_trace(
+                    input.public_key.expect("public-key mode requires a key"),
+                    input.message,
+                    None,
+                    Some(metadata),
+                ),
+            }
             .context("rebuild public SHRINCS relation")
         })
         .collect::<Result<Vec<_>>>()?;
@@ -183,7 +327,7 @@ pub fn verify_batch_with_profile(
     );
 
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
-    bind_public_batch(&mut challenger, statements, &proof.metadata);
+    bind_public_batch(&mut challenger, inputs, &proof.metadata, mode);
     let (ab, c) = flock_core::verifier::verify_core(
         &setup.r1cs,
         &proof.zerocheck,
@@ -270,15 +414,21 @@ fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstra
 
 fn bind_public_batch(
     challenger: &mut impl Challenger,
-    statements: &[BatchStatement],
+    statements: &[BatchPublicInput<'_>],
     metadata: &[StatefulMetadata],
+    mode: BatchMode,
 ) {
     challenger.observe_label(b"flockroot-public-batch-v0");
+    challenger.observe_label(mode.transcript_label());
     challenger.observe_bytes(&(statements.len() as u64).to_le_bytes());
     for (statement, metadata) in statements.iter().zip(metadata) {
-        challenger.observe_bytes(&statement.public_key.to_bytes());
+        match (statement.public_key, statement.pq_root) {
+            (Some(public_key), None) => challenger.observe_bytes(&public_key.to_bytes()),
+            (None, Some(pq_root)) => challenger.observe_bytes(pq_root),
+            _ => unreachable!("invalid batch public input"),
+        }
         challenger.observe_bytes(&(statement.message.len() as u64).to_le_bytes());
-        challenger.observe_bytes(&statement.message);
+        challenger.observe_bytes(statement.message);
         challenger.observe_bytes(&metadata.leaf_index.to_be_bytes());
         challenger.observe_bytes(&metadata.counter.to_be_bytes());
         challenger.observe_bytes(&[metadata.leaf_depth]);

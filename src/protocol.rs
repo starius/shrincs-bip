@@ -1,5 +1,6 @@
 use crate::proof::{
-    BatchProof, BatchStatement, prove_batch_with_profile, verify_batch_with_profile,
+    BatchProof, CommittedKeyPublicStatement, CommittedKeyStatement,
+    prove_committed_key_batch_with_profile, verify_committed_key_batch_with_profile,
 };
 use crate::shrincs::{ShrincsPublicKey, StatefulSignature};
 use anyhow::{Context, Result, ensure};
@@ -31,9 +32,8 @@ pub struct BlockAuthorization {
 pub struct PublicAuthorization {
     #[serde(with = "hex32")]
     pub internal_key: [u8; 32],
-    pub public_key: ShrincsPublicKey,
-    #[serde(default, with = "hex32_vec")]
-    pub pq_path: Vec<[u8; 32]>,
+    #[serde(with = "hex32")]
+    pub pq_root: [u8; 32],
     #[serde(default, with = "optional_hex32")]
     pub script_root: Option<[u8; 32]>,
 }
@@ -60,28 +60,32 @@ pub fn prove_block_with_profile(
     let mut public = Vec::with_capacity(authorizations.len());
     let mut statements = Vec::with_capacity(authorizations.len());
     for authorization in authorizations {
+        ensure!(
+            authorization.pq_path.is_empty(),
+            "hidden multi-leaf PQ paths are not implemented"
+        );
+        let pq_root = pq_root(&authorization.public_key, &authorization.pq_path);
         validate_output_opening(
             &authorization.output_key,
             &authorization.internal_key,
-            &authorization.public_key,
-            &authorization.pq_path,
+            &pq_root,
             authorization.script_root.as_ref(),
         )?;
         public.push(PublicAuthorization {
             internal_key: authorization.internal_key,
-            public_key: authorization.public_key.clone(),
-            pq_path: authorization.pq_path.clone(),
+            pq_root,
             script_root: authorization.script_root,
         });
-        statements.push(BatchStatement {
+        statements.push(CommittedKeyStatement {
             public_key: authorization.public_key.clone(),
+            pq_root,
             message: authorization.message.to_vec(),
             signature: authorization.signature.clone(),
         });
     }
-    let shrincs_proof = prove_batch_with_profile(&statements, profile)?;
+    let shrincs_proof = prove_committed_key_batch_with_profile(&statements, profile)?;
     Ok(FlockrootBlockProof {
-        version: 0,
+        version: 1,
         authorizations: public,
         shrincs_proof,
     })
@@ -96,7 +100,7 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 0, "unsupported Flockroot proof version");
+    ensure!(proof.version == 1, "unsupported Flockroot proof version");
     ensure!(
         expected.len() == proof.authorizations.len(),
         "Flockroot statement count mismatch"
@@ -108,30 +112,26 @@ pub fn verify_block_with_profile(
         validate_output_opening(
             expected_key,
             &authorization.internal_key,
-            &authorization.public_key,
-            &authorization.pq_path,
+            &authorization.pq_root,
             authorization.script_root.as_ref(),
         )?;
-        statements.push(BatchStatement {
-            public_key: authorization.public_key.clone(),
+        statements.push(CommittedKeyPublicStatement {
+            pq_root: authorization.pq_root,
             message: expected_message.to_vec(),
-            signature: StatefulSignature { bytes: Vec::new() },
         });
     }
-    verify_batch_with_profile(&statements, &proof.shrincs_proof, profile)
+    verify_committed_key_batch_with_profile(&statements, &proof.shrincs_proof, profile)
 }
 
 pub fn derive_output_key(
     internal_key: &[u8; 32],
-    public_key: &ShrincsPublicKey,
-    pq_path: &[[u8; 32]],
+    pq_root: &[u8; 32],
     script_root: Option<&[u8; 32]>,
 ) -> Result<[u8; 32]> {
     let secp = Secp256k1::verification_only();
     let xonly =
         XOnlyPublicKey::from_byte_array(*internal_key).context("invalid Flockroot internal key")?;
     let internal = PublicKey::from_x_only_public_key(xonly, Parity::Even);
-    let pq_root = pq_root(public_key, pq_path);
     let hybrid_tweak = scalar_from_hash(tagged_hash(
         "Flockroot/HybridTweak",
         &[internal_key.as_slice(), pq_root.as_slice()].concat(),
@@ -150,6 +150,15 @@ pub fn derive_output_key(
         .add_exp_tweak(&secp, &tap_tweak)
         .context("invalid TapTweak")?;
     Ok(output.x_only_public_key().0.serialize())
+}
+
+pub fn derive_output_key_from_opening(
+    internal_key: &[u8; 32],
+    public_key: &ShrincsPublicKey,
+    pq_path: &[[u8; 32]],
+    script_root: Option<&[u8; 32]>,
+) -> Result<[u8; 32]> {
+    derive_output_key(internal_key, &pq_root(public_key, pq_path), script_root)
 }
 
 pub fn pq_root(public_key: &ShrincsPublicKey, path: &[[u8; 32]]) -> [u8; 32] {
@@ -174,12 +183,11 @@ pub fn pq_root(public_key: &ShrincsPublicKey, path: &[[u8; 32]]) -> [u8; 32] {
 fn validate_output_opening(
     output_key: &[u8; 32],
     internal_key: &[u8; 32],
-    public_key: &ShrincsPublicKey,
-    pq_path: &[[u8; 32]],
+    pq_root: &[u8; 32],
     script_root: Option<&[u8; 32]>,
 ) -> Result<()> {
     ensure!(
-        derive_output_key(internal_key, public_key, pq_path, script_root)? == *output_key,
+        derive_output_key(internal_key, pq_root, script_root)? == *output_key,
         "Flockroot output opening does not match the witness program"
     );
     Ok(())

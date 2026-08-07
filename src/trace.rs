@@ -1,8 +1,8 @@
 use crate::shrincs::{
     FXMSS_HEIGHT, HASH_SIZE, SF_FXMSS_TREE, SF_WOTS_C_GRIND, SF_WOTS_C_HASH, SF_WOTS_C_PK,
     SHA256_IV_BYTES, ShrincsError, ShrincsPublicKey, StatefulMetadata, StatefulSignature,
-    WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT, compress_bytes, indexes_from_grind, shared_midstate,
-    verify_stateful,
+    WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT, compress_bytes, indexes_from_grind, sha256,
+    shared_midstate, verify_stateful,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -188,11 +188,6 @@ impl TraceBuilder {
         self.hash_from_state(self.constants(&SHA256_IV_BYTES), message, 0)
     }
 
-    fn prefixed_hash(&mut self, pk_seed: &[u8; 16], rest: Vec<SymbolicByte>) -> Vec<SymbolicByte> {
-        let midstate = shared_midstate(pk_seed);
-        self.hash_from_state(self.constants(&midstate), rest, 64)
-    }
-
     fn hash_from_state(
         &mut self,
         mut state: Vec<SymbolicByte>,
@@ -233,6 +228,16 @@ impl TraceBuilder {
                 .push(WiringConstraint::Constant(position, value));
         }
     }
+
+    fn bind_symbols(&mut self, output: &[SymbolicByte], expected: &[SymbolicByte]) {
+        assert_eq!(output.len(), expected.len());
+        for (symbolic, expected) in output.iter().zip(expected) {
+            let Origin::Digest(position) = symbolic.origin else {
+                panic!("hash output must have a digest origin");
+            };
+            self.add_origin_constraint(position, &expected.origin);
+        }
+    }
 }
 
 pub fn build_stateful_trace(
@@ -240,6 +245,32 @@ pub fn build_stateful_trace(
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatefulMetadata>,
+) -> Result<TraceResult, ShrincsError> {
+    build_stateful_trace_inner(public_key, message, signature, expected_metadata, None)
+}
+
+pub fn build_stateful_committed_trace(
+    public_key: &ShrincsPublicKey,
+    pq_root: &[u8; 32],
+    message: &[u8],
+    signature: Option<&StatefulSignature>,
+    expected_metadata: Option<&StatefulMetadata>,
+) -> Result<TraceResult, ShrincsError> {
+    build_stateful_trace_inner(
+        public_key,
+        message,
+        signature,
+        expected_metadata,
+        Some(pq_root),
+    )
+}
+
+fn build_stateful_trace_inner(
+    public_key: &ShrincsPublicKey,
+    message: &[u8],
+    signature: Option<&StatefulSignature>,
+    expected_metadata: Option<&StatefulMetadata>,
+    committed_pq_root: Option<&[u8; 32]>,
 ) -> Result<TraceResult, ShrincsError> {
     let (metadata, signature_bytes) = if let Some(signature) = signature {
         let metadata = verify_stateful(public_key, message, signature)?;
@@ -278,6 +309,41 @@ pub fn build_stateful_trace(
     let leaf_height = FXMSS_HEIGHT - parsed.leaf_depth;
 
     let mut builder = TraceBuilder::new();
+    let committed_key = committed_pq_root.is_some();
+    let pk_seed = if committed_key {
+        builder.private(&public_key.pk_seed)
+    } else {
+        builder.constants(&public_key.pk_seed)
+    };
+    let sl_root = if committed_key {
+        builder.private(&public_key.sl_root)
+    } else {
+        builder.constants(&public_key.sl_root)
+    };
+    let sf_root = if committed_key {
+        builder.private(&public_key.sf_root)
+    } else {
+        builder.constants(&public_key.sf_root)
+    };
+    let prefix_state = if committed_key {
+        let mut block = pk_seed.clone();
+        block.extend(builder.constants(&[0u8; 48]));
+        let iv = builder.constants(&SHA256_IV_BYTES);
+        builder.record_compression(&iv, &block)
+    } else {
+        builder.constants(&shared_midstate(&public_key.pk_seed))
+    };
+
+    if let Some(expected_root) = committed_pq_root {
+        let mut leaf = builder.constants(&[0]);
+        leaf.extend(pk_seed.clone());
+        leaf.extend(sl_root.clone());
+        leaf.extend(sf_root.clone());
+        let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
+        let leaf_hash = builder.hash_from_state(leaf_state, leaf, 64);
+        builder.bind_output(&leaf_hash, expected_root);
+    }
+
     let r = builder.private(parsed.r);
     let mut adrs = [0u8; 22];
     adrs[0] = leaf_height as u8;
@@ -285,16 +351,16 @@ pub fn build_stateful_trace(
 
     let mut inner_message = Vec::new();
     inner_message.extend(r.clone());
-    inner_message.extend(builder.constants(&public_key.pk_seed));
-    inner_message.extend(builder.constants(&public_key.sf_root));
+    inner_message.extend(pk_seed.clone());
+    inner_message.extend(sf_root.clone());
     inner_message.extend(builder.constants(&adrs[0..9]));
-    inner_message.extend(builder.constants(&public_key.sl_root));
+    inner_message.extend(sl_root);
     inner_message.extend(builder.constants(message));
     let inner_digest = builder.hash(inner_message);
 
     let mut outer_message = Vec::new();
     outer_message.extend(r);
-    outer_message.extend(builder.constants(&public_key.pk_seed));
+    outer_message.extend(pk_seed.clone());
     outer_message.extend(builder.constants(&adrs[0..9]));
     outer_message.extend(inner_digest);
     let message_digest = builder.hash(outer_message);
@@ -305,7 +371,7 @@ pub fn build_stateful_trace(
     grind_rest.extend(message_digest.clone());
     grind_rest.extend(builder.constants(&[0u8; 4]));
     grind_rest.extend(builder.constants(&parsed.counter.to_be_bytes()));
-    let grind_digest = builder.prefixed_hash(&public_key.pk_seed, grind_rest);
+    let grind_digest = builder.hash_from_state(prefix_state.clone(), grind_rest, 64);
     builder.bind_output(&grind_digest[0..16], &metadata.grind_digest);
 
     let mut tips = Vec::with_capacity(WOTS_C_CHAIN_COUNT * HASH_SIZE);
@@ -318,7 +384,7 @@ pub fn build_stateful_trace(
             adrs[18..22].copy_from_slice(&(j as u32).to_be_bytes());
             let mut rest = builder.constants(&adrs);
             rest.extend(node);
-            node = builder.prefixed_hash(&public_key.pk_seed, rest)[0..16].to_vec();
+            node = builder.hash_from_state(prefix_state.clone(), rest, 64)[0..16].to_vec();
         }
         tips.extend(node);
     }
@@ -327,7 +393,7 @@ pub fn build_stateful_trace(
     adrs[14..22].fill(0);
     let mut rest = builder.constants(&adrs);
     rest.extend(tips);
-    let mut node = builder.prefixed_hash(&public_key.pk_seed, rest)[0..16].to_vec();
+    let mut node = builder.hash_from_state(prefix_state.clone(), rest, 64)[0..16].to_vec();
 
     adrs[9] = SF_FXMSS_TREE;
     adrs[10..22].fill(0);
@@ -346,15 +412,27 @@ pub fn build_stateful_trace(
         }
         let mut rest = builder.constants(&adrs);
         rest.extend(children);
-        node = builder.prefixed_hash(&public_key.pk_seed, rest)[0..16].to_vec();
+        node = builder.hash_from_state(prefix_state.clone(), rest, 64)[0..16].to_vec();
     }
-    builder.bind_output(&node, &public_key.sf_root);
+    if committed_key {
+        builder.bind_symbols(&node, &sf_root);
+    } else {
+        builder.bind_output(&node, &public_key.sf_root);
+    }
 
     Ok(TraceResult {
         compressions: builder.compressions,
         constraints: builder.constraints,
         metadata,
     })
+}
+
+fn tagged_hash_midstate(tag: &str) -> [u8; 32] {
+    let tag_hash = sha256(tag.as_bytes());
+    let mut block = [0u8; 64];
+    block[0..32].copy_from_slice(&tag_hash);
+    block[32..64].copy_from_slice(&tag_hash);
+    compress_bytes(&SHA256_IV_BYTES, &block)
 }
 
 fn bytes_to_words8(bytes: &[u8; 32]) -> [u32; 8] {
