@@ -1,51 +1,98 @@
 # Flockroot prototype report
 
-Flockroot is an experimental SegWit construction with a normal Schnorr key spend and a mandatory companion SHRINCS authorization. The Schnorr signature remains in the transaction witness. The SHRINCS signatures for all Flockroot key spends in a block are proved together by one Flock proof.
+Flockroot is an experimental SegWit construction with a normal Schnorr key spend and a mandatory companion SHRINCS authorization. The transaction witness is exactly a Taproot-style 64- or 65-byte EC signature. SHRINCS public keys and signatures do not appear in transaction witnesses. One Flock proof in the block proves all companion PQ authorizations.
 
-The prototype works end to end, but the current Flock proof is not a compression of the underlying SHRINCS signatures. For 64 spends, the optimized proof is 229,414 bytes while the 64 depth-6 SHRINCS signatures are 40,576 bytes. The important result is now clearer: batching works, and the cryptographic proof grows slowly, but the Ligerito opening has a roughly 150--200 kB floor at this circuit size.
+The prototype works end to end for both SHRINCS paths. A regtest block containing 63 stateful authorizations, one stateless authorization, and one ordinary script-path spend was accepted independently by two nodes.
+
+The result is useful but not yet block-scale. The mixed 64-spend proof is 225,147 bytes. A pure batch of 64 stateless signatures is 248,349 bytes and takes 12.5 seconds to prove. A 128-stateless-signature batch exhausted this server's available memory after reaching about 21.3 GiB RSS.
 
 ## Construction
 
-For internal EC key `P`, PQ authorization root `K`, and ordinary tapscript root `S`:
+Let:
+
+- `P` be an even-Y Taproot internal EC key;
+- `K` be the root of the mandatory PQ tree;
+- `S` be an optional ordinary tapscript tree root;
+- `T = K` when there is no ordinary script tree;
+- `T = H_TapBranch(sort(K, S))` otherwise.
+
+The output uses the standard Taproot tweak:
 
 ```
-J = P + H_FlockrootHybridTweak(x(P) || K) * G
-I = the even-Y x-only representation of J
-Q = I + H_TapTweak(x(I) || S) * G
+u = H_TapTweak(x(P) || T)
+Q = P + u * G
 scriptPubKey = OP_2 <x(Q)>
 ```
 
-The current single-SHRINCS construction sets `K` to this typed leaf:
+The prototype grinds the internal key until `Q` has even Y. This lets the block verifier lift `x(Q)` to the actual output point and recover:
 
 ```
-PQLeaf = H_FlockrootPQLeaf(version_0 || shrincs_public_key)
+P = Q - u * G
 ```
 
-The implemented key spend has a 64- or 65-byte BIP340 signature as the first witness item. It uses the BIP341 key-path transaction digest (`ext_flag = 0`). Native validation checks that the disclosed internal EC key, public `K`, and optional `S` derive the witness program `x(Q)`. The Flock proof verifies that:
+The block proof publishes only `u`, 32 bytes per key spend. Flock proves that `u` is the Taproot tweak of the recovered `P` and a tree root containing the hidden SHRINCS public key.
 
-- the hidden SHRINCS public key hashes to the published `K`;
-- the SHRINCS signature is valid for the same 32-byte transaction digest.
+The current single-SHRINCS PQ leaf is:
 
-The proof relation currently supports the direct leaf above and rejects a nonempty hidden PQ Merkle path. Supporting multiple PQ leaves would additionally require proving every branch hash and its ordering inside Flock.
+```
+K = H_FlockrootPQLeaf(version_0 || shrincs_public_key)
+```
 
-The ordinary tapscript path is retained. Its control block opens `S` against `Q` using `I` as the internal key. A script-path spend does not require a SHRINCS proof.
+For a key spend:
+
+1. Native script validation verifies the BIP340 signature against `x(Q)` using the BIP341 key-path digest (`ext_flag = 0`).
+2. Block validation reads `u` from the Flock proof and recovers even-Y `P = Q - u*G`.
+3. Flock proves `u = H_TapTweak(x(P) || K)` for a hidden SHRINCS public key.
+4. The same Flock relation proves a valid stateful or stateless SHRINCS signature over the transaction digest.
+
+An ordinary script tree is combined with the PQ root as a normal depth-1 TapBranch. A script-path control block therefore contains the internal key and the PQ root as one sibling. The regtest script-path witness is:
+
+```
+<OP_TRUE script> <leaf_version || internal_key || pq_root>
+```
+
+No PQ proof is required for a script-path spend. Proving a key spend from an output that also has an ordinary script tree is not implemented yet; that requires proving the hidden sorted TapBranch inside Flock.
+
+## Proof placement
+
+Every Flockroot key-spend transaction has one witness element:
+
+```
+<64-byte BIP340 signature>
+```
+
+The aggregate proof is carried once in a coinbase output:
+
+```
+OP_RETURN <"FLOCKRT\0" || version_u8 || proof>
+```
+
+This fixes the earlier prototype mistake of placing a PQ opening or proof carrier in a spending transaction witness. Missing, corrupted, duplicate, unsupported-version, oversized, or unneeded coinbase proof carriers are rejected.
+
+An `OP_RETURN` output pays base weight, so this is deliberately only a softfork-compatible prototype transport. A deployable Flock section would need a versioned consensus serialization and a decision about weight treatment.
 
 ## Flock relation
 
-The Rust implementation handles the stateful Bitcoin variant of SHRINCS. It independently verifies the SHRINCS format and emits a trace of SHA-256 compression calls. A depth-6 signature with the committed-key relation produces 262 SHA-256 compressions.
+The Rust code independently implements SHRINCS verification and translates it into SHA-256 compression traces. It supports:
+
+- the stateful WOTS+C and FXMSS path;
+- the 5,776-byte stateless FORS, WOTS-TW, XMSS, and hypertree path;
+- a mixed batch containing either path;
+- a hidden 48-byte SHRINCS public key;
+- the PQ leaf hash and TapTweak binding.
+
+A committed-key depth-6 stateful signature over a 32-byte Bitcoin digest uses 264 SHA-256 compressions. The stateless signature in the mixed regtest uses 1,536 compressions. The exact stateless count depends on the WOTS-TW chain starts.
 
 The proof consists of:
 
-- the upstream Flock SHA-256 compression R1CS;
-- byte bridge constraints exposing each compression's input chaining value, message block, and output chaining value;
-- a wiring sumcheck binding those exposed bytes into the SHRINCS message digest, WOTS+C chains, grinding check, and stateful Merkle path;
-- a tagged SHA-256 leaf hash binding the hidden SHRINCS public key to the public PQ root.
+- Flock's SHA-256 compression R1CS;
+- byte bridge constraints exposing each compression's input state, message block, and output;
+- a wiring sumcheck binding those bytes into the SHRINCS hash graph;
+- one shared commitment, zerocheck, lincheck, wiring proof, and PCS opening for the batch.
 
-All statements share one Flock commitment, one R1CS proof, one wiring sumcheck, and one PCS opening. This is genuine Flock batching, not a concatenation of independent proofs.
+This is one batched Flock proof, not a concatenation of per-signature proofs.
 
-The shared first SHA-256 block `pk_seed || zeros(48)` is omitted from the trace and represented by its public midstate. Witness generation uses Flock's fused SHA witness and matrix generation. The SHRINCS wiring weights remain sparse during both proving and verification.
-
-The Rust library exports `prove_block` and `verify_block`, a CLI, and the following C ABI used by Bitcoin Core:
+The Rust library exports `prove_block` and `verify_block`, a CLI, and this C ABI used by Bitcoin Core:
 
 ```c
 bool flockroot_verify_block(const uint8_t* statements,
@@ -54,162 +101,129 @@ bool flockroot_verify_block(const uint8_t* statements,
                             size_t proof_len);
 ```
 
-## Segregated proof carrier
-
-The proof is carried by exactly one Flockroot key-spend witness:
-
-```
-<BIP340 signature>
-"FLOCKRT\0" || version_u8 || proof
-```
-
-The second item is part of an existing SegWit witness serialization and is covered by the block witness commitment. It therefore receives witness weight rather than base weight. Adding it does not change the transaction ID or the key-path sighash. Multiple proof carriers, unsupported carrier versions, oversized proofs, and a carrier without a corresponding block proof statement are rejected.
-
-This is still a prototype encoding. A deployed design needs a versioned, bounded consensus serialization and miner/template integration.
-
 ## Measurements
 
-All compilation and measurements ran through Nix on `large`, a 16-vCPU AMD EPYC Rome server with 30 GiB RAM. Flock must be compiled with native CPU features on this machine. Without `-C target-cpu=native`, Rust selects Flock's bit-by-bit software fallback for binary-field multiplication.
+Compilation and measurements ran through Nix on `large`, a 16-vCPU AMD EPYC Rome server with 30 GiB RAM. The Rust build uses `-C target-cpu=native`; without it, Flock uses a much slower software path for binary-field multiplication.
 
-### Batch scaling
+### Final mixed regtest
 
-These runs use the compact `Slim` profile and valid depth-6 SHRINCS statements. The 128- and 256-statement rows repeat the 64 statements to measure proof geometry; they are not valid stateful-wallet usage.
-
-| Statements | SHA-256 compressions | Circuit `m` | Proof bytes | Prove seconds | Verify seconds | Peak prover RSS |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 262 | 25 | 159,850 | 0.15 | 0.10 | 118 MiB |
-| 2 | 524 | 26 | 166,350 | 0.19 | 0.10 | 195 MiB |
-| 4 | 1,048 | 27 | 175,558 | 0.27 | 0.10 | 332 MiB |
-| 8 | 2,096 | 28 | 190,414 | 0.40 | 0.12 | 588 MiB |
-| 16 | 4,192 | 29 | 198,254 | 0.70 | 0.15 | 1.02 GiB |
-| 32 | 8,384 | 30 | 208,654 | 1.24 | 0.23 | 1.94 GiB |
-| 64 | 16,768 | 31 | 229,414 | 2.31 | 0.36 | 3.80 GiB |
-| 128 | 33,536 | 32 | 243,398 | 4.76 | 0.59 | 7.63 GiB |
-| 256 | 67,072 | 33 | 263,654 | 10.14 | 1.10 | 15.11 GiB |
-
-The proof is not linear in the number of signatures. From 64 to 256 statements, the SHA workload grows fourfold while the complete proof grows by 34,240 bytes. Prover memory and time are approximately linear in the padded circuit size, which is the practical limit for large blocks.
-
-There is a small genuinely linear part in the serialized statement:
-
-- 65 bytes per spend for the internal EC key, 32-byte PQ root, and optional-script-root marker;
-- 27 bytes per spend for the SHRINCS leaf index, grinding counter, leaf depth, and grinding digest.
-
-This is 92 public bytes per spend in the direct-leaf construction. The SHRINCS key is now proof witness data and is not serialized in the public block authorization. Compared with the previous 89-byte opening, replacing the 48-byte key and eight-byte empty-path vector encoding with a 32-byte PQ root saves exactly 24 bytes per spend. The 27-byte SHRINCS metadata remains public because it determines the current trace shape.
-
-The complete serialized proof is not guaranteed to shrink by exactly this amount in one run. Ligerito opens transcript-selected Merkle positions, and the number of distinct authentication nodes depends on those positions. In matched old/new runs over the same 64 distinct addresses, removing 1,536 public bytes changed the complete proof from 228,870 to 229,414 bytes because the new transcript selected 2,080 bytes of additional Ligerito authentication nodes. Across batch sizes 1 through 64, the new proof was smaller in five of seven measurements. The 24-byte structural saving is linear; the Merkle multiproof variation is not.
-
-### Ligerito profiles
-
-The same 64 statements give:
-
-| Profile | Claimed soundness | Proof bytes | Prove seconds | Verify seconds | Peak prover RSS |
-|---|---:|---:|---:|---:|---:|
-| Fast | 100 bit | 426,582 | 2.12 | 0.34 | 3.27 GiB |
-| Slim | 100 bit | 229,414 | 2.37 | 0.36 | 3.80 GiB |
-| Secure | 120 bit | 625,646 | 2.16 | 0.38 | 3.27 GiB |
-
-The prototype fixes block proofs to `Slim` because this experiment is about minimum footprint. A consensus proposal cannot silently use this choice: 100-bit soundness and the upstream soundness analysis need explicit review. The available 120-bit profile is almost three times larger.
-
-### Proof breakdown
-
-For the 64-spend `Slim` proof:
-
-| Serialized component | Bytes |
-|---|---:|
-| Complete block proof | 229,414 |
-| Public block authorizations | 4,168 |
-| SHRINCS batch proof | 225,245 |
-| PCS opening | 218,368 |
-| Ligerito part of PCS opening | 214,248 |
-| Initial Ligerito proof | 129,888 |
-| Recursive Ligerito roots | 168 |
-| Recursive Ligerito proofs | 74,760 |
-| Final Ligerito proof | 8,048 |
-| Ligerito sumcheck | 1,032 |
-| SHRINCS metadata | 1,736 |
-| Zerocheck | 2,920 |
-| Lincheck | 1,360 |
-| Wiring sumcheck | 792 |
-| Commitment | 64 |
-
-The 64-signature relation has 16,768 real SHA-256 compressions, padded to 32,768 circuit slots. The byte bridge uses a 65,536-bit block per compression, so the complete circuit has `2^31` logical bits. Flock's stock SHA-256 relation uses a 32,768-bit block and has one fewer circuit dimension for the same batch.
-
-An isolated stock-SHA run with the same `Slim` profile and 16,768 compressions produced a 204,391-byte proof in 0.567 seconds and verified in 0.0055 seconds. Its prover processed about 29,584 compressions/s. The complete SHRINCS relation processed about 7,260 compressions/s in the corresponding 2.31-second run. The remaining difference comes from the doubled bridge circuit, the SHRINCS wiring argument, and public relation reconstruction.
-
-The byte bridge cannot simply pack 16 bytes into one field word. The current wiring proof needs independently addressable bytes, while multiplication in `GF(2^128)` mixes basis coordinates. Removing the extra circuit dimension needs a bit-level/ring-switch wiring argument or a memory/permutation argument over SHA input and output slots. It is not a serialization tweak.
-
-### Regtest block
-
-The final regtest block contains 64 Flockroot key spends and one ordinary Flockroot tapscript spend. The near-limit version is padded with inert coinbase outputs to exercise full-block serialization and validation.
+The workload has 64 key spends (63 stateful and one stateless) and one script-path spend.
 
 | Item | Result |
 |---|---:|
-| Flock proof | 229,414 bytes |
-| Proof carrier including header | 229,423 bytes |
-| Unpadded workload block | 238,012 bytes / 250,483 WU |
-| Near-limit block | 1,159,737 bytes / 3,937,383 WU |
-| Prove, including CLI overhead | 2.305 s |
-| Core validation, node 0 | 0.439 s |
-| Core validation, node 1 | 0.449 s |
-| Block hash | `1652be1d2169c95c339ffdb697462e2b507b125b173a0306ac3d11ba9d206fa9` |
+| Aggregate proof | 225,147 bytes |
+| Coinbase carrier including header | 225,156 bytes |
+| Public tweak authorizations | 2,056 bytes |
+| SHRINCS metadata | 2,077 bytes |
+| SHA-256 compressions | 18,168 |
+| Unpadded workload block | 233,791 bytes / 921,787 WU |
+| Near-limit block | 987,201 bytes / 3,935,427 WU |
+| Prove, including CLI overhead | 2.673 s |
+| Core validation, node 0 | 0.450 s |
+| Core validation, node 1 | 0.471 s |
+| Block hash | `0d2717f116f755775d1778359d45701153150150d067c96f5e31e290a68e1d55` |
 
-A depth-6 SHRINCS signature is 634 bytes, so 64 unaggregated signatures total 40,576 bytes. The optimized proof is still 5.65 times larger. Flockroot is therefore not footprint-competitive with putting these SHRINCS signatures directly in witness.
+The private SHRINCS signatures represented by this proof total 45,718 bytes: 63 depth-6 stateful signatures at 634 bytes plus one 5,776-byte stateless signature. The proof is about 4.92 times larger.
 
-## PQ-root boundary assessment
+For comparison, an all-stateful 64-spend proof under the final relation is 225,030 bytes, contains 16,896 compressions, and takes 2.35 seconds to prove.
 
-Hashing the per-spend opening records to one root does not remove them: a verifier still needs the records unless Flock proves their contents and their relation to the on-chain key.
+### Stateless scaling
 
-The prototype now publishes only the internal EC key and PQ root needed by native secp256k1 validation. The 48-byte SHRINCS public key is non-public Flock witness data. Flock proves both that this key hashes to the public PQ root and that it verifies the SHRINCS signature. It therefore removes the SHRINCS key from the plain authorization without proving secp256k1 arithmetic inside Flock. This does not claim that the proof system hides the witness cryptographically.
+These are generic public-key Flock proofs over repeated valid stateless test vectors. Repetition measures circuit and proof geometry; it is not a wallet usage pattern. These rows do not include the block protocol's 32-byte Taproot tweak per spend.
 
-This saves 24 public bytes per spend in the implemented direct-leaf construction. A future multiple-algorithm tree could also hide its `32 * depth` sibling hashes, but the relation would have to prove branch ordering as well as the hashes. That extension is not implemented; nonempty hidden paths are rejected.
+| Signatures | SHA-256 compressions | Proof bytes | Prove seconds |
+|---:|---:|---:|---:|
+| 1 | 1,577 | 175,137 | 0.284 |
+| 2 | 3,154 | 189,901 | 0.435 |
+| 4 | 6,308 | 197,973 | 0.754 |
+| 8 | 12,616 | 207,973 | 1.293 |
+| 16 | 25,232 | 223,581 | 2.586 |
+| 32 | 50,464 | 235,453 | 5.652 |
+| 64 | 100,928 | 248,349 | 12.492 |
+| 128 | 201,856 | OOM | 21.3 GiB RSS before kill |
 
-Hiding the remaining 27-byte SHRINCS metadata would require a fixed-shape circuit for private leaf indices, grinding choices, WOTS chain starts, and variable Merkle depths. The next material size target is therefore the Ligerito/bridge proof, not this metadata.
+The cryptographic proof grows slowly, but prover time and memory grow approximately linearly with the padded circuit. This implementation therefore does not yet support thousands of stateless signatures in one block.
+
+### Linear public data
+
+Flock proof size is not the only serialized component. The current block object also contains:
+
+- 32 bytes per spend for the Taproot tweak `u`;
+- 31 bytes per stateful signature for trace-shape metadata;
+- 116 bytes per stateless signature for trace-shape metadata.
+
+The metadata makes private, data-dependent WOTS chain lengths and Merkle directions reproducible to the verifier. Removing it requires a fixed-shape circuit with private selectors.
+
+The remaining 32-byte tweak is more fundamental in this hash-only design. Native secp256k1 validation needs it to recover `P` from `Q`. Removing it while keeping a one-element transaction witness would require proving the secp256k1 relation inside Flock, or another construction that avoids recovering `P`. A constant-size hash-only proof cannot let the verifier reconstruct an arbitrary independent scalar for every spend.
+
+### Backend experiment
+
+Flock `main` is pinned at `879072249e52b8b9054bf0c6a034cec20f8f6fc7`. The unmerged `circuits` branch at `123d47520bc1e03703938dc8928c39a13cd6a733` was also tested.
+
+It reduced the 64-stateless prove time from 12.5 to 10.6 seconds, with essentially unchanged proof size, but the 128-signature run still exhausted memory. Its integer-lane mode cannot be enabled by setting one parameter on the old single-table API; the witness must be compacted and proved through the branch's newer circuit interface. The prototype therefore remains on Flock `main`.
+
+## Exact witnesses
+
+The first key spend in the final block has one 64-byte element:
+
+```
+4d5645bb186075bd78aeaac5ab7aebbafa30dd947c60fe20ef4d0ba4d0ee8fbcf40212c7264bd0131b837120597a74343f3b104f53841477ac3e1d0e9c9e6f25
+```
+
+The script-path test has two elements of 1 and 65 bytes:
+
+```
+51
+c08a93046d22897b40361bcd154301ff4b7ed3c170c45e44d445d2ae2ae38947d7a903702aae2f8f43368ad6d7c0160dae2ea0ae446df10b7b653198ef022c61a6
+```
+
+The 65-byte control block is `0xc0 || internal_key || pq_root`.
 
 ## Regtest artifacts
 
 Artifacts are retained on `large`:
 
 ```
-/tmp/flockroot-regtest-hidden-root-artifacts
-/tmp/flockroot-regtest-hidden-root
+/tmp/flockroot-mixed-artifacts
 ```
 
-The 64-spend output is:
+Important identifiers:
 
 ```
-address:       bcrt1zfnd6uau46f366uhta47ccwutqxlyyvpusgjktq0gr54zqeun46lqtur58g
-scriptPubKey:  52204cdbae7795d263ad72ebed7d8c3b8b01be42303c82256581e81d2a206793aebe
-funding txid:  f6a94bbdd7e111127ae6738da8cd015ab948e2fa82851c8524f9912bec1d426a
+address:       bcrt1z3nhpa4ur47qn5le42zn8rdsyxg8wj42qzryspg5zjr8uza3ymycsqxe4ns
+scriptPubKey:  52208cee1ed783af813a7f3550a671b604320ee9554010c900a28290cfc17624d931
+funding txid:  29fc05c5432e67c251e8320fb0536c68dedaaf938fb4c19160ac7e8fe54e39f4
 ```
 
-The artifact directory contains the EC and SHRINCS private keys, funding transaction, every spending transaction, serialized proof, full block, and metrics. These are deterministic test keys and must not be used for funds.
+The directory contains deterministic EC and SHRINCS private keys, the funding transaction, all spending transactions, the serialized proof, the full block, and metrics. The keys are test-only.
 
 ## Validation performed
 
-- Rust native verification matches a deterministic Python SHRINCS vector.
-- Rust rejects altered SHRINCS signatures and altered messages.
-- `cargo test --all-targets` passes.
+- Rust stateful verification matches the existing Python reference vector.
+- Rust stateless verification matches a newly generated Python reference vector.
+- Altered stateful and stateless signatures are rejected.
+- Standalone Flock proofs verify for both paths.
+- A mixed stateful/stateless block proof verifies through the C ABI in Bitcoin Core.
+- `cargo test --all-targets` passes remotely.
 - `nix build .` produces the CLI, static library, and C header.
-- Bitcoin Core's 733 C++ unit tests pass.
-- A missing Flock proof is rejected with `bad-flockroot-proof`.
-- A byte-corrupted proof is rejected with `bad-flockroot-proof`.
-- Changing the published PQ root and recomputing the expected EC output key is rejected because the hidden SHRINCS key no longer opens that root.
-- A second proof carrier is rejected with `bad-flockroot-spend`.
-- The valid near-limit block is accepted independently by two disconnected nodes.
-- The 64 key spends use 64 distinct internal EC keys and output addresses.
-- A normal tapscript spend from a Flockroot output is accepted without adding a PQ statement.
+- Bitcoin Core's targeted C++ tests pass.
+- Missing, corrupted, and duplicate block proof carriers are rejected.
+- The valid near-limit block is accepted by two disconnected nodes.
+- All 64 key spends use one-element, 64-byte transaction witnesses.
+- A normal script-path spend is accepted with a 65-byte control block containing the PQ sibling.
 
 ## Prototype limitations
 
 - There is no deployment mechanism. Witness v2 is treated as active wherever Taproot is active.
-- The witness carrier is a prototype, not a final Flock serialization design.
-- The proof format is canonicalized Rust `bincode`, not a stable consensus encoding.
-- Only stateful SHRINCS verification is proved.
-- Only the direct SHRINCS PQ root is supported; hidden nonempty PQ paths are rejected.
-- The 100-bit `Slim` profile is not justified for consensus use.
-- Prover memory grows to about 15 GiB at 256 statements and prevents a realistic all-spend full-block test on this server.
-- Mempool, mining-template, fee, and relay integration are not implemented. Tests construct blocks directly.
-- The Flockroot tapscript path does not support an annex in this prototype.
+- The coinbase `OP_RETURN` proof carrier is not a proposed final encoding and pays base weight.
+- The proof uses canonical Rust `bincode`, not a stable consensus format.
+- Only a direct SHRINCS PQ leaf is proved for key spends. Hidden PQ paths and an additional ordinary script root are rejected.
+- The output-even-Y requirement is handled by key grinding, not a wallet API.
+- The 100-bit `Slim` profile needs explicit security review before consensus use.
+- Prover memory prevents realistic block-scale batches of stateless signatures.
+- The proof still has linear public tweak and trace-metadata components.
+- Mempool, mining-template, fee, relay, and incremental-proof integration are absent. Tests construct blocks directly.
+- The Flockroot script path does not support an annex in this prototype.
 - The SHRINCS internal hash width remains 16 bytes, as requested for this feasibility experiment.
 
 ## Reproduction
@@ -222,4 +236,4 @@ nix build .
 ./result/bin/flockroot verify-block --authorizations authorizations.json --proof proof.bin
 ```
 
-Bitcoin Core is in `/home/user/bitcoin/flock`. It is configured with `FLOCKROOT_ROOT` pointing to the Rust Nix result. The functional test is `test/functional/feature_flockroot.py`.
+Bitcoin Core is in `/home/user/bitcoin/flock`. Configure it with `FLOCKROOT_ROOT` pointing to the Rust Nix result. The end-to-end test is `test/functional/feature_flockroot.py`.
