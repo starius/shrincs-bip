@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use flock_core::challenger::FsChallenger;
 use flock_core::pcs::Commitment;
-use flock_core::proof::R1csProofCircuitLigerito;
+use flock_core::proof::R1csProofCircuitU64MulGkrLigerito;
 use flock_prover::native_secp::{
     FixedBaseOpening, NativeVerifier, fixed_base_opening_tree_circuit,
     fixed_base_opening_tree_verifier_template,
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
 const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
-const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v0";
+const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v1";
 
 static VERIFIER_CACHE: OnceLock<Mutex<HashMap<usize, Arc<NativeVerifier>>>> = OnceLock::new();
 
@@ -30,7 +30,7 @@ pub struct EcOpeningProof {
     pub version: u8,
     pub opening_root: [u8; 32],
     pub commitment: Commitment,
-    pub proof: R1csProofCircuitLigerito,
+    pub proof: R1csProofCircuitU64MulGkrLigerito,
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +54,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
     let mut challenger = FsChallenger::new(PROOF_DOMAIN);
     let (proof, commitment) = batch.circuit.prove(&mut challenger);
     Ok(EcOpeningProof {
-        version: 3,
+        version: 4,
         opening_root: batch.opening_root,
         commitment,
         proof,
@@ -62,7 +62,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
 }
 
 pub fn verify_ec_openings(output_keys: &[[u8; 32]], proof: &EcOpeningProof) -> Result<()> {
-    ensure!(proof.version == 3, "unsupported EC opening proof version");
+    ensure!(proof.version == 4, "unsupported EC opening proof version");
     ensure!(!output_keys.is_empty(), "empty EC opening batch");
     for output_key in output_keys {
         even_point_coordinates(output_key)?;
