@@ -4,7 +4,7 @@ Flockroot is an experimental SegWit construction with a normal Schnorr key spend
 
 The prototype now proves the secp256k1 opening relation with native Flock circuit tables. A regtest block containing one stateless SHRINCS authorization, one ordinary 64-byte key-spend witness, and one ordinary script-path spend was accepted independently by two Bitcoin Core nodes. Missing and corrupted proofs were rejected.
 
-The construction works, and proof size grows slowly with additional openings. The current bit-blasted secp256k1 arithmetic is not block-scale: one EC opening needs about 2.1 GB of prover memory, and two need about 3.9 GB. A practical implementation needs a dedicated integer-multiplication protocol or lookup table in Flock.
+The construction works, and proof size grows slowly with additional openings. A dedicated `u64` multiplication relation reduces one-opening proving time, but its generic element-table representation is still not block-scale: one EC opening uses 3.1 GiB of prover memory, four use 11.4 GiB, and eight exceed the available memory. A practical implementation needs a specialized exponentiation GKR or a sound lookup/bus protocol in Flock.
 
 ## Construction
 
@@ -67,7 +67,7 @@ No PQ proof is required for a script-path spend. Proving a key spend from an out
 
 The Flock `circuits` branch has heterogeneous R1CS tables, but it does not contain a secp256k1 field or integer-multiplication table. The prototype adds exact relations for:
 
-- 64-by-64-bit multiplication with a 128-bit result;
+- 64-by-64-bit multiplication with a 128-bit result, using multiplicative-group exponentiation in `GF(2^128)`;
 - addition with carry and subtraction with borrow;
 - bit decomposition, equality, selection, packing, and byte-order conversion;
 - SHA-256 compression in the same heterogeneous circuit.
@@ -84,7 +84,7 @@ For every opening, the circuit checks:
 
 Only `x(Q)` and the shared opening root are public EC inputs. `P`, `u`, both Y coordinates, intermediate points, and the opening paths remain private.
 
-Cheap relations are packed 16 logical operations per physical Flock row. Exact multiplication is bit-blasted and cannot be packed this way. One opening currently needs about 7,860 logical multiplication rows, which dominates proving time and memory.
+Cheap relations are packed 16 logical operations per physical Flock row. For `x * y = lo + 2^64 * hi`, the multiplication table proves `g^(x*y) = g^(lo + 2^64*hi)`, where `g` generates `GF(2^128)*`. A low-bit constraint removes the ambiguity modulo the group's order. The exponentiation is represented as a generic 966-column element table, padded to 1,024 columns. One opening invokes 2,436 such multiplications, which dominates proving time and memory.
 
 ## Proof placement
 
@@ -132,35 +132,39 @@ Compilation and measurements ran through Nix on `large`, a 16-vCPU AMD EPYC Rome
 
 ### Native EC opening scaling
 
-These measurements isolate the Flock proof of `Q_i = P_i + u_i*G` and the shared opening tree. The CLI constructs the verifier circuit for each invocation.
+These measurements isolate the Flock proof of `Q_i = P_i + u_i*G` and the shared opening tree. `Build` is circuit construction. `Verify` is low-level proof verification with the circuit already available.
 
-| Openings | Encoded proof | Prove | Verify | Peak RSS |
-|---:|---:|---:|---:|---:|
-| 1 | 338,636 bytes | 19.621 s | 7.497 s | 2,064 MiB |
-| 2 | 353,076 bytes | 38.831 s | 14.489 s | 3,839 MiB |
+| Openings | Build | Encoded proof | Prove | Verify | Peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1.845 s | 355,115 bytes | 9.048 s | 0.092 s | 3,171 MiB |
+| 2 | 3.596 s | 372,595 bytes | 17.783 s | 0.181 s | 5,970 MiB |
+| 4 | 7.156 s | 396,475 bytes | 37.501 s | 0.349 s | 11,655 MiB |
+| 8 | completed | OOM | OOM after 86.6 s | - | >19,500 MiB |
 
-The second opening adds only 14,440 proof bytes, but doubles arithmetic work and nearly doubles memory. This shows that Flock aggregation is working; the scalability problem is the circuit implementation of non-native integer multiplication.
+Proof aggregation is working: four openings add only 41,360 bytes to the one-opening proof. Arithmetic work and memory remain approximately linear, however. The eight-opening run built a circuit with 19,488 multiplication rows and was killed during proving.
 
-In a low-level benchmark with the circuit already constructed, proof verification took about 0.097 seconds. Most of the CLI and Bitcoin validation time above is deterministic reconstruction of the large fixed-base circuit and its tables. A verifier can cache topology by batch size, but this does not solve prover cost.
+The previous optimized Boolean multiplier produced a 311,731-byte one-opening proof in 11.005 seconds and used 1,803 MiB. The element relation reduces proving time by 17.8%, but increases proof size by 13.9% and peak memory by 75.9%. This experiment shows that avoiding the Boolean multiplier is useful, but materializing every exponentiation step as an element-table column is not.
+
+The registered `Fast` PCS profile already minimizes prover work. The next useful change is a specialized batched exponentiation GKR that reduces to claims on the committed operand and result bits, or a sound lookup/bus for smaller-limb products. Flock's current public tree contains neither primitive. This requires integration with the common PCS and circuit-wiring argument; a detached proof would not bind the multiplication operands to the rest of the secp256k1 circuit.
 
 ### Full proof and regtest
-
-The Rust integration test with one stateful authorization produced a 495,762-byte block proof in 20.623 seconds and verified it in 7.547 seconds.
 
 The final Bitcoin regtest uses one stateless authorization and one script-path spend:
 
 | Item | Result |
 |---|---:|
-| Aggregate block proof | 512,815 bytes |
-| Native EC-opening component | 337,292 bytes |
+| Aggregate block proof | 531,983 bytes |
+| Native EC-opening component | 356,460 bytes |
 | SHRINCS component | 175,522 bytes |
 | SHRINCS SHA-256 compressions | 1,538 |
-| Unpadded workload block | 513,332 bytes / 2,052,803 WU |
-| Near-limit block | 986,217 bytes / 3,944,343 WU |
-| Prove, including CLI setup | 20.331 s |
-| Core validation, node 0 | 8.053 s |
-| Core validation, node 1 | 8.129 s |
-| Block hash | `507e37f5b6a245c9e3e46dc6ced253ae628097a02f9ad8eb173e87e0b9effaac` |
+| Unpadded workload block | 532,500 bytes / 2,129,475 WU |
+| Near-limit block | 981,340 bytes / 3,924,835 WU |
+| Prove, including CLI setup | 11.195 s |
+| Core validation, warm node | 0.256 s |
+| Core validation, fresh node | 2.464 s |
+| Block hash | `29e53d159957ab4ad5551812905c8e78c6c32f76ae1fa07df75b7325b7eefa95` |
+
+A separately timed CLI run produced the same 531,983-byte proof in 10.95 seconds with 3,242,884 KiB peak RSS. The proof contains a 356,354-byte inner EC proof and 73-byte EC commitment. The SHRINCS component contains 124 bytes of metadata and a 170,512-byte PCS opening.
 
 ### SHRINCS scaling
 
@@ -211,10 +215,10 @@ The 65-byte control block is `0xc0 || internal_key || pq_root`.
 
 ## Regtest artifacts
 
-The native-proof artifacts are retained on `large`:
+The element-multiplier artifacts are retained on `large`:
 
 ```
-/tmp/flockroot-native-artifacts
+/tmp/flockroot-element-artifacts
 ```
 
 Important identifiers:
@@ -239,7 +243,7 @@ The directory contains deterministic EC and SHRINCS private keys, the funding tr
 - `nix build .` builds the CLI, static library, C header, and ordinary release tests.
 - Bitcoin Core's targeted sigop-count tests pass.
 - Missing and corrupted block proofs are rejected.
-- The valid 3,944,343-WU block is accepted independently by two disconnected nodes.
+- The valid 3,924,835-WU block is accepted independently by two disconnected nodes.
 - The key spend uses a one-element, 64-byte transaction witness.
 - A normal script-path spend is accepted with a 65-byte control block containing the PQ sibling.
 
@@ -247,7 +251,8 @@ One unrelated upstream `flock-core` debug test fails on the unmodified `circuits
 
 ## Prototype limitations
 
-- The bit-blasted native secp256k1 multiplication is not block-scale. Proving time and memory are approximately linear in the number of openings.
+- The generic element-table exponentiation used by native secp256k1 multiplication is not block-scale. Proving time and memory are approximately linear in the number of openings, and eight openings OOM on a 30-GiB server.
+- A block-scale multiplier needs a specialized exponentiation GKR or a sound lookup/bus integrated with Flock's PCS and circuit wiring.
 - EC and SHRINCS are two Flock proofs linked by one SHA-256 opening root, not one unified circuit. Their composition needs formal review.
 - Verifier circuit construction is currently repeated for every block and dominates measured validation time.
 - There is no deployment mechanism. Witness v2 is treated as active wherever Taproot is active.
