@@ -1,5 +1,5 @@
 use flockroot_shrincs::BatchStatement;
-use flockroot_shrincs::protocol::pq_root;
+use flockroot_shrincs::protocol::{pq_root, tap_tweak};
 use flockroot_shrincs::shrincs::verify_stateful;
 use flockroot_shrincs::trace::{build_stateful_committed_trace, build_stateful_trace};
 
@@ -51,9 +51,12 @@ fn rejects_tampered_signature() {
 fn committed_key_trace_hides_the_key_but_binds_its_pq_root() {
     let statement = vector();
     let root = pq_root(&statement.public_key, &[]);
+    let internal_key = [7; 32];
+    let tweak = tap_tweak(&internal_key, &root, None);
     let prover_trace = build_stateful_committed_trace(
         &statement.public_key,
-        &root,
+        &internal_key,
+        &tweak,
         &statement.message,
         Some(&statement.signature),
         None,
@@ -66,14 +69,15 @@ fn committed_key_trace_hides_the_key_but_binds_its_pq_root() {
     };
     let verifier_trace = build_stateful_committed_trace(
         &hidden_key,
-        &root,
+        &internal_key,
+        &tweak,
         &statement.message,
         None,
         Some(&prover_trace.metadata),
     )
     .unwrap();
 
-    assert_eq!(prover_trace.compressions.len(), 260);
+    assert_eq!(prover_trace.compressions.len(), 262);
     assert_eq!(
         prover_trace.constraints, verifier_trace.constraints,
         "the committed relation must not depend on the hidden key bytes"

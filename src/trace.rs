@@ -251,7 +251,8 @@ pub fn build_stateful_trace(
 
 pub fn build_stateful_committed_trace(
     public_key: &ShrincsPublicKey,
-    pq_root: &[u8; 32],
+    internal_key: &[u8; 32],
+    tap_tweak: &[u8; 32],
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatefulMetadata>,
@@ -261,7 +262,7 @@ pub fn build_stateful_committed_trace(
         message,
         signature,
         expected_metadata,
-        Some(pq_root),
+        Some((internal_key, tap_tweak)),
     )
 }
 
@@ -270,7 +271,7 @@ fn build_stateful_trace_inner(
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatefulMetadata>,
-    committed_pq_root: Option<&[u8; 32]>,
+    committed_taproot: Option<(&[u8; 32], &[u8; 32])>,
 ) -> Result<TraceResult, ShrincsError> {
     let (metadata, signature_bytes) = if let Some(signature) = signature {
         let metadata = verify_stateful(public_key, message, signature)?;
@@ -309,7 +310,7 @@ fn build_stateful_trace_inner(
     let leaf_height = FXMSS_HEIGHT - parsed.leaf_depth;
 
     let mut builder = TraceBuilder::new();
-    let committed_key = committed_pq_root.is_some();
+    let committed_key = committed_taproot.is_some();
     let pk_seed = if committed_key {
         builder.private(&public_key.pk_seed)
     } else {
@@ -334,14 +335,19 @@ fn build_stateful_trace_inner(
         builder.constants(&shared_midstate(&public_key.pk_seed))
     };
 
-    if let Some(expected_root) = committed_pq_root {
+    if let Some((internal_key, tap_tweak)) = committed_taproot {
         let mut leaf = builder.constants(&[0]);
         leaf.extend(pk_seed.clone());
         leaf.extend(sl_root.clone());
         leaf.extend(sf_root.clone());
         let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
         let leaf_hash = builder.hash_from_state(leaf_state, leaf, 64);
-        builder.bind_output(&leaf_hash, expected_root);
+
+        let mut tweak_message = builder.constants(internal_key);
+        tweak_message.extend(leaf_hash);
+        let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
+        let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
+        builder.bind_output(&tweak_hash, tap_tweak);
     }
 
     let r = builder.private(parsed.r);

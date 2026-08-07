@@ -27,14 +27,16 @@ pub struct BatchStatement {
 #[derive(Clone, Debug)]
 pub(crate) struct CommittedKeyStatement {
     pub public_key: ShrincsPublicKey,
-    pub pq_root: [u8; 32],
+    pub internal_key: [u8; 32],
+    pub tap_tweak: [u8; 32],
     pub message: Vec<u8>,
     pub signature: StatefulSignature,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CommittedKeyPublicStatement {
-    pub pq_root: [u8; 32],
+    pub internal_key: [u8; 32],
+    pub tap_tweak: [u8; 32],
     pub message: Vec<u8>,
 }
 
@@ -63,7 +65,7 @@ impl BatchMode {
 #[derive(Clone, Copy)]
 struct BatchPublicInput<'a> {
     public_key: Option<&'a ShrincsPublicKey>,
-    pq_root: Option<&'a [u8; 32]>,
+    taproot_opening: Option<(&'a [u8; 32], &'a [u8; 32])>,
     message: &'a [u8],
 }
 
@@ -110,7 +112,7 @@ pub fn prove_batch_with_profile(
         .map(|statement| BatchProverInput {
             public: BatchPublicInput {
                 public_key: Some(&statement.public_key),
-                pq_root: None,
+                taproot_opening: None,
                 message: &statement.message,
             },
             public_key: &statement.public_key,
@@ -129,7 +131,7 @@ pub(crate) fn prove_committed_key_batch_with_profile(
         .map(|statement| BatchProverInput {
             public: BatchPublicInput {
                 public_key: None,
-                pq_root: Some(&statement.pq_root),
+                taproot_opening: Some((&statement.internal_key, &statement.tap_tweak)),
                 message: &statement.message,
             },
             public_key: &statement.public_key,
@@ -147,10 +149,11 @@ fn prove_batch_inner(
     ensure!(!inputs.is_empty(), "empty SHRINCS batch");
     let traces = inputs
         .iter()
-        .map(|input| match input.public.pq_root {
-            Some(root) => build_stateful_committed_trace(
+        .map(|input| match input.public.taproot_opening {
+            Some((internal_key, tap_tweak)) => build_stateful_committed_trace(
                 input.public_key,
-                root,
+                internal_key,
+                tap_tweak,
                 input.public.message,
                 Some(input.signature),
                 None,
@@ -248,7 +251,7 @@ pub fn verify_batch_with_profile(
         .iter()
         .map(|statement| BatchPublicInput {
             public_key: Some(&statement.public_key),
-            pq_root: None,
+            taproot_opening: None,
             message: &statement.message,
         })
         .collect::<Vec<_>>();
@@ -264,7 +267,7 @@ pub(crate) fn verify_committed_key_batch_with_profile(
         .iter()
         .map(|statement| BatchPublicInput {
             public_key: None,
-            pq_root: Some(&statement.pq_root),
+            taproot_opening: Some((&statement.internal_key, &statement.tap_tweak)),
             message: &statement.message,
         })
         .collect::<Vec<_>>();
@@ -296,10 +299,11 @@ fn verify_batch_inner(
         .iter()
         .zip(&proof.metadata)
         .map(|(input, metadata)| {
-            match input.pq_root {
-                Some(root) => build_stateful_committed_trace(
+            match input.taproot_opening {
+                Some((internal_key, tap_tweak)) => build_stateful_committed_trace(
                     &hidden_key,
-                    root,
+                    internal_key,
+                    tap_tweak,
                     input.message,
                     None,
                     Some(metadata),
@@ -422,9 +426,12 @@ fn bind_public_batch(
     challenger.observe_label(mode.transcript_label());
     challenger.observe_bytes(&(statements.len() as u64).to_le_bytes());
     for (statement, metadata) in statements.iter().zip(metadata) {
-        match (statement.public_key, statement.pq_root) {
+        match (statement.public_key, statement.taproot_opening) {
             (Some(public_key), None) => challenger.observe_bytes(&public_key.to_bytes()),
-            (None, Some(pq_root)) => challenger.observe_bytes(pq_root),
+            (None, Some((internal_key, tap_tweak))) => {
+                challenger.observe_bytes(internal_key);
+                challenger.observe_bytes(tap_tweak);
+            }
             _ => unreachable!("invalid batch public input"),
         }
         challenger.observe_bytes(&(statement.message.len() as u64).to_le_bytes());

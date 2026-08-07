@@ -1,5 +1,5 @@
 use flockroot_shrincs::protocol::{
-    PublicAuthorization, derive_output_key, derive_output_key_from_opening, pq_root,
+    PublicAuthorization, derive_output_key, derive_output_key_from_opening, pq_root, tap_tweak,
 };
 use flockroot_shrincs::{
     BatchStatement, BlockAuthorization, StatefulMetadata, prove_block, verify_block, wire,
@@ -16,19 +16,48 @@ fn vector() -> BatchStatement {
         .remove(0)
 }
 
+fn internal_key_for_even_outputs(openings: &[([u8; 32], Option<[u8; 32]>)]) -> [u8; 32] {
+    use secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+    let secp = Secp256k1::new();
+    for candidate in 1u32.. {
+        let mut bytes = [0u8; 32];
+        bytes[28..].copy_from_slice(&candidate.to_be_bytes());
+        let secret = SecretKey::from_byte_array(bytes).unwrap();
+        let internal_key = PublicKey::from_secret_key(&secp, &secret)
+            .x_only_public_key()
+            .0
+            .serialize();
+        if openings.iter().all(|(pq_root, script_root)| {
+            derive_output_key(&internal_key, pq_root, script_root.as_ref()).is_ok()
+        }) {
+            return internal_key;
+        }
+    }
+    unreachable!()
+}
+
 #[test]
 fn output_key_commits_to_pq_key_path_and_script_root() {
     let statement = vector();
+    let base_root = pq_root(&statement.public_key, &[]);
+    let path_root = pq_root(&statement.public_key, &[[7; 32]]);
+    let script_root = [9; 32];
+    let internal_key = internal_key_for_even_outputs(&[
+        (base_root, None),
+        (path_root, None),
+        (base_root, Some(script_root)),
+    ]);
     let base =
-        derive_output_key_from_opening(&GENERATOR_XONLY, &statement.public_key, &[], None).unwrap();
+        derive_output_key_from_opening(&internal_key, &statement.public_key, &[], None).unwrap();
     let with_path =
-        derive_output_key_from_opening(&GENERATOR_XONLY, &statement.public_key, &[[7; 32]], None)
+        derive_output_key_from_opening(&internal_key, &statement.public_key, &[[7; 32]], None)
             .unwrap();
     let with_script = derive_output_key_from_opening(
-        &GENERATOR_XONLY,
+        &internal_key,
         &statement.public_key,
         &[],
-        Some(&[9; 32]),
+        Some(&script_root),
     )
     .unwrap();
 
@@ -57,12 +86,11 @@ fn rejects_invalid_internal_key() {
 #[test]
 fn public_proof_data_has_compact_canonical_encoding() {
     let statement = vector();
+    let root = pq_root(&statement.public_key, &[]);
     let authorization = PublicAuthorization {
-        internal_key: GENERATOR_XONLY,
-        pq_root: pq_root(&statement.public_key, &[]),
-        script_root: None,
+        tap_tweak: tap_tweak(&GENERATOR_XONLY, &root, None),
     };
-    assert_eq!(wire::encode(&authorization).unwrap().len(), 65);
+    assert_eq!(wire::encode(&authorization).unwrap().len(), 32);
 
     let metadata = StatefulMetadata {
         leaf_index: 1,
@@ -85,11 +113,12 @@ fn public_proof_data_has_compact_canonical_encoding() {
 fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
     let statement = vector();
     let root = pq_root(&statement.public_key, &[]);
-    let output_key = derive_output_key(&GENERATOR_XONLY, &root, None).unwrap();
+    let internal_key = internal_key_for_even_outputs(&[(root, None)]);
+    let output_key = derive_output_key(&internal_key, &root, None).unwrap();
     let message: [u8; 32] = statement.message.clone().try_into().unwrap();
     let authorization = BlockAuthorization {
         output_key,
-        internal_key: GENERATOR_XONLY,
+        internal_key,
         public_key: statement.public_key,
         pq_path: vec![],
         script_root: None,
@@ -100,21 +129,20 @@ fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
     verify_block(&[(output_key, message)], &proof).unwrap();
 
     let mut changed = proof;
-    changed.authorizations[0].pq_root[0] ^= 1;
-    let changed_output =
-        derive_output_key(&GENERATOR_XONLY, &changed.authorizations[0].pq_root, None).unwrap();
-    assert!(verify_block(&[(changed_output, message)], &changed).is_err());
+    changed.authorizations[0].tap_tweak[0] ^= 1;
+    assert!(verify_block(&[(output_key, message)], &changed).is_err());
 }
 
 #[test]
 fn block_proof_rejects_hidden_pq_paths_until_branch_selection_is_proved() {
     let statement = vector();
     let root = pq_root(&statement.public_key, &[[7; 32]]);
-    let output_key = derive_output_key(&GENERATOR_XONLY, &root, None).unwrap();
+    let internal_key = internal_key_for_even_outputs(&[(root, None)]);
+    let output_key = derive_output_key(&internal_key, &root, None).unwrap();
     let message: [u8; 32] = statement.message.clone().try_into().unwrap();
     let authorization = BlockAuthorization {
         output_key,
-        internal_key: GENERATOR_XONLY,
+        internal_key,
         public_key: statement.public_key,
         pq_path: vec![[7; 32]],
         script_root: None,

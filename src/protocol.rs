@@ -31,11 +31,7 @@ pub struct BlockAuthorization {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PublicAuthorization {
     #[serde(with = "hex32")]
-    pub internal_key: [u8; 32],
-    #[serde(with = "hex32")]
-    pub pq_root: [u8; 32],
-    #[serde(default, with = "optional_hex32")]
-    pub script_root: Option<[u8; 32]>,
+    pub tap_tweak: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,21 +60,26 @@ pub fn prove_block_with_profile(
             authorization.pq_path.is_empty(),
             "hidden multi-leaf PQ paths are not implemented"
         );
+        ensure!(
+            authorization.script_root.is_none(),
+            "hidden script-tree branches are not implemented"
+        );
         let pq_root = pq_root(&authorization.public_key, &authorization.pq_path);
-        validate_output_opening(
-            &authorization.output_key,
+        let tap_tweak = tap_tweak(
             &authorization.internal_key,
             &pq_root,
             authorization.script_root.as_ref(),
+        );
+        validate_output_opening(
+            &authorization.output_key,
+            &authorization.internal_key,
+            &tap_tweak,
         )?;
-        public.push(PublicAuthorization {
-            internal_key: authorization.internal_key,
-            pq_root,
-            script_root: authorization.script_root,
-        });
+        public.push(PublicAuthorization { tap_tweak });
         statements.push(CommittedKeyStatement {
             public_key: authorization.public_key.clone(),
-            pq_root,
+            internal_key: authorization.internal_key,
+            tap_tweak,
             message: authorization.message.to_vec(),
             signature: authorization.signature.clone(),
         });
@@ -109,14 +110,10 @@ pub fn verify_block_with_profile(
     for ((expected_key, expected_message), authorization) in
         expected.iter().zip(&proof.authorizations)
     {
-        validate_output_opening(
-            expected_key,
-            &authorization.internal_key,
-            &authorization.pq_root,
-            authorization.script_root.as_ref(),
-        )?;
+        let internal_key = recover_internal_key(expected_key, &authorization.tap_tweak)?;
         statements.push(CommittedKeyPublicStatement {
-            pq_root: authorization.pq_root,
+            internal_key,
+            tap_tweak: authorization.tap_tweak,
             message: expected_message.to_vec(),
         });
     }
@@ -132,24 +129,16 @@ pub fn derive_output_key(
     let xonly =
         XOnlyPublicKey::from_byte_array(*internal_key).context("invalid Flockroot internal key")?;
     let internal = PublicKey::from_x_only_public_key(xonly, Parity::Even);
-    let hybrid_tweak = scalar_from_hash(tagged_hash(
-        "Flockroot/HybridTweak",
-        &[internal_key.as_slice(), pq_root.as_slice()].concat(),
-    ))?;
-    let hybrid = internal
-        .add_exp_tweak(&secp, &hybrid_tweak)
-        .context("invalid hybrid tweak")?;
-    let (hybrid_xonly, _) = hybrid.x_only_public_key();
-
-    let mut tap_tweak_input = hybrid_xonly.serialize().to_vec();
-    if let Some(root) = script_root {
-        tap_tweak_input.extend_from_slice(root);
-    }
-    let tap_tweak = scalar_from_hash(tagged_hash("TapTweak", &tap_tweak_input))?;
-    let output = PublicKey::from_x_only_public_key(hybrid_xonly, Parity::Even)
-        .add_exp_tweak(&secp, &tap_tweak)
+    let tweak = scalar_from_hash(tap_tweak(internal_key, pq_root, script_root))?;
+    let output = internal
+        .add_exp_tweak(&secp, &tweak)
         .context("invalid TapTweak")?;
-    Ok(output.x_only_public_key().0.serialize())
+    let (output_xonly, parity) = output.x_only_public_key();
+    ensure!(
+        parity == Parity::Even,
+        "Flockroot output key must have even Y"
+    );
+    Ok(output_xonly.serialize())
 }
 
 pub fn derive_output_key_from_opening(
@@ -180,17 +169,70 @@ pub fn pq_root(public_key: &ShrincsPublicKey, path: &[[u8; 32]]) -> [u8; 32] {
     root
 }
 
-fn validate_output_opening(
-    output_key: &[u8; 32],
+pub fn taproot_tree_root(pq_root: &[u8; 32], script_root: Option<&[u8; 32]>) -> [u8; 32] {
+    let Some(script_root) = script_root else {
+        return *pq_root;
+    };
+    let (left, right) = if pq_root <= script_root {
+        (*pq_root, *script_root)
+    } else {
+        (*script_root, *pq_root)
+    };
+    tagged_hash("TapBranch", &[left.as_slice(), right.as_slice()].concat())
+}
+
+pub fn tap_tweak(
     internal_key: &[u8; 32],
     pq_root: &[u8; 32],
     script_root: Option<&[u8; 32]>,
+) -> [u8; 32] {
+    let tree_root = taproot_tree_root(pq_root, script_root);
+    tagged_hash(
+        "TapTweak",
+        &[internal_key.as_slice(), tree_root.as_slice()].concat(),
+    )
+}
+
+fn validate_output_opening(
+    output_key: &[u8; 32],
+    internal_key: &[u8; 32],
+    tap_tweak: &[u8; 32],
 ) -> Result<()> {
+    let secp = Secp256k1::verification_only();
+    let internal_xonly =
+        XOnlyPublicKey::from_byte_array(*internal_key).context("invalid Flockroot internal key")?;
+    let internal = PublicKey::from_x_only_public_key(internal_xonly, Parity::Even);
+    let tweak = scalar_from_hash(*tap_tweak)?;
+    let output = internal
+        .add_exp_tweak(&secp, &tweak)
+        .context("invalid TapTweak")?;
+    let (output_xonly, parity) = output.x_only_public_key();
     ensure!(
-        derive_output_key(internal_key, pq_root, script_root)? == *output_key,
+        parity == Parity::Even,
+        "Flockroot output key must have even Y"
+    );
+    ensure!(
+        output_xonly.serialize() == *output_key,
         "Flockroot output opening does not match the witness program"
     );
     Ok(())
+}
+
+fn recover_internal_key(output_key: &[u8; 32], tap_tweak: &[u8; 32]) -> Result<[u8; 32]> {
+    let secp = Secp256k1::verification_only();
+    let output_xonly =
+        XOnlyPublicKey::from_byte_array(*output_key).context("invalid Flockroot output key")?;
+    let output = PublicKey::from_x_only_public_key(output_xonly, Parity::Even);
+    let tweak = scalar_from_hash(*tap_tweak)?;
+    let internal = output
+        .add_exp_tweak(&secp, &negate_scalar(tweak))
+        .context("invalid inverse TapTweak")?;
+    let (internal_xonly, parity) = internal.x_only_public_key();
+    ensure!(
+        parity == Parity::Even,
+        "recovered Flockroot internal key has odd Y"
+    );
+    Ok(internal_xonly.serialize())
 }
 
 fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
@@ -204,6 +246,33 @@ fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
 
 fn scalar_from_hash(hash: [u8; 32]) -> Result<Scalar> {
     Scalar::from_be_bytes(hash).map_err(|_| anyhow::anyhow!("tweak exceeds curve order"))
+}
+
+fn negate_scalar(scalar: Scalar) -> Scalar {
+    const CURVE_ORDER: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36,
+        0x41, 0x41,
+    ];
+    let bytes = scalar.to_be_bytes();
+    if bytes == [0; 32] {
+        return scalar;
+    }
+    let mut negated = [0u8; 32];
+    let mut borrow = 0u16;
+    for index in (0..32).rev() {
+        let minuend = u16::from(CURVE_ORDER[index]);
+        let subtrahend = u16::from(bytes[index]) + borrow;
+        if minuend >= subtrahend {
+            negated[index] = (minuend - subtrahend) as u8;
+            borrow = 0;
+        } else {
+            negated[index] = (minuend + 256 - subtrahend) as u8;
+            borrow = 1;
+        }
+    }
+    debug_assert_eq!(borrow, 0);
+    Scalar::from_be_bytes(negated).expect("n - scalar is a valid scalar")
 }
 
 mod hex32 {
