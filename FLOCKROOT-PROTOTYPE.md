@@ -141,10 +141,10 @@ The final regtest block contains 64 Flockroot key spends and one ordinary Flockr
 | Proof carrier including header | 228,751 bytes |
 | Unpadded workload block | 237,340 bytes / 249,811 WU |
 | Near-limit block | 1,159,065 bytes / 3,936,711 WU |
-| Prove, including CLI overhead | 2.579 s |
-| Core validation, node 0 | 0.420 s |
-| Core validation, node 1 | 0.429 s |
-| Block hash | `51860581648636c591a8e526b87834873b58e20e34d217775c190bfd07a2c79a` |
+| Prove, including CLI overhead | 2.415 s |
+| Core validation, node 0 | 0.419 s |
+| Core validation, node 1 | 0.441 s |
+| Block hash | `614e6327a96d481a785b57e493bc1f263b5cbc2ab3b5960e93655e1db23326cb` |
 
 A depth-6 SHRINCS signature is 634 bytes, so 64 unaggregated signatures total 40,576 bytes. The optimized proof is still 5.64 times larger. Flockroot is therefore not footprint-competitive with putting these SHRINCS signatures directly in witness.
 
