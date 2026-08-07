@@ -1,11 +1,13 @@
+#[cfg(test)]
 use crate::shrincs::SHA256_IV_BYTES;
 use crate::trace::{
-    BRIDGE_BLOCK_BITS, BRIDGE_BLOCK_LOG, BRIDGE_USEFUL_BITS, Compression, HIN_BRIDGE_WORD_BASE,
-    HOUT_BRIDGE_WORD_BASE, MESSAGE_BRIDGE_WORD_BASE,
+    BRIDGE_BLOCK_BITS, BRIDGE_BLOCK_LOG, BRIDGE_BLOCK_WORDS, BRIDGE_USEFUL_BITS, Compression,
+    HIN_BRIDGE_WORD_BASE, HOUT_BRIDGE_WORD_BASE, MESSAGE_BRIDGE_WORD_BASE,
 };
 use flock_core::field::F128;
+use flock_core::lincheck::pack_z_lincheck_from_packed;
+use flock_core::pcs::PcsParams;
 use flock_core::pcs::ligerito::LigeritoProfile;
-use flock_core::pcs::{PcsParams, pack_witness};
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use flock_prover::r1cs_hashes::sha2;
 
@@ -40,20 +42,37 @@ impl BridgeSetup {
         }
     }
 
-    pub fn build_witness(&self, compressions: &[Compression]) -> Vec<F128> {
+    pub fn build_witness_ab(
+        &self,
+        compressions: &[Compression],
+    ) -> (Vec<F128>, Vec<F128>, Vec<F128>, Vec<u8>) {
         assert!(compressions.len() <= self.slots);
-        let dummy_h = words8(&SHA256_IV_BYTES);
-        let dummy_m = [0u32; 16];
-        let dummy = (dummy_h, dummy_m);
-        let mut witness = vec![false; self.slots * BRIDGE_BLOCK_BITS];
+        let n_blocks_log = self.slots.trailing_zeros() as usize;
+        let (base_z, base_a, base_b, _) =
+            sha2::generate_witness_with_ab_packed_and_lincheck(compressions, n_blocks_log);
+        let words_per_base_block = sha2::K / 128;
+        let mut z = vec![F128::ZERO; self.slots * BRIDGE_BLOCK_WORDS];
+        let mut a = vec![F128::ZERO; z.len()];
+        let mut b = vec![F128::ZERO; z.len()];
+        let padding = ([0u32; 8], [0u32; 16]);
         for slot in 0..self.slots {
-            let compression = compressions.get(slot).unwrap_or(&dummy);
-            let base = slot * BRIDGE_BLOCK_BITS;
-            let sha_witness = sha2::build_block_witness(&compression.0, &compression.1);
-            witness[base..base + sha2::K].copy_from_slice(&sha_witness);
-            fill_byte_bridges(&mut witness[base..base + BRIDGE_BLOCK_BITS], compression);
+            let base_start = slot * words_per_base_block;
+            let bridge_start = slot * BRIDGE_BLOCK_WORDS;
+            z[bridge_start..bridge_start + words_per_base_block]
+                .copy_from_slice(&base_z[base_start..base_start + words_per_base_block]);
+            a[bridge_start..bridge_start + words_per_base_block]
+                .copy_from_slice(&base_a[base_start..base_start + words_per_base_block]);
+            b[bridge_start..bridge_start + words_per_base_block]
+                .copy_from_slice(&base_b[base_start..base_start + words_per_base_block]);
+            fill_byte_bridges_packed(
+                &mut z[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
+                &mut a[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
+                &mut b[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
+                compressions.get(slot).unwrap_or(&padding),
+            );
         }
-        pack_witness(&witness, self.r1cs.m)
+        let z_lincheck = pack_z_lincheck_from_packed(&z, self.r1cs.m, self.r1cs.k_log);
+        (z, a, b, z_lincheck)
     }
 }
 
@@ -133,31 +152,43 @@ fn add_byte_bridge(
     // The remaining 120 bits have empty A/B rows, so C = I forces them to zero.
 }
 
-fn fill_byte_bridges(witness: &mut [bool], compression: &Compression) {
+fn fill_byte_bridges_packed(
+    z: &mut [F128],
+    a: &mut [F128],
+    b: &mut [F128],
+    compression: &Compression,
+) {
     for byte in 0..64 {
         let value = word_byte(&compression.1, byte);
-        set_bridge_byte(witness, MESSAGE_BRIDGE_WORD_BASE + byte, value);
+        set_bridge_byte_packed(z, a, b, MESSAGE_BRIDGE_WORD_BASE + byte, value);
     }
     let output = sha2::sha256_compress(&compression.0, &compression.1);
     for byte in 0..32 {
-        set_bridge_byte(
-            witness,
+        set_bridge_byte_packed(
+            z,
+            a,
+            b,
             HIN_BRIDGE_WORD_BASE + byte,
             word_byte(&compression.0, byte),
         );
-        set_bridge_byte(
-            witness,
+        set_bridge_byte_packed(
+            z,
+            a,
+            b,
             HOUT_BRIDGE_WORD_BASE + byte,
             word_byte(&output, byte),
         );
     }
 }
 
-fn set_bridge_byte(witness: &mut [bool], word: usize, value: u8) {
-    let base = word * 128;
-    for bit in 0..8 {
-        witness[base + bit] = ((value >> bit) & 1) != 0;
-    }
+fn set_bridge_byte_packed(z: &mut [F128], a: &mut [F128], b: &mut [F128], word: usize, value: u8) {
+    let value = F128 {
+        lo: u64::from(value),
+        hi: 0,
+    };
+    z[word] = value;
+    a[word] = value;
+    b[word] = F128 { lo: 0xff, hi: 0 };
 }
 
 fn sha_message_bit(byte: usize, bit: usize) -> usize {
@@ -176,10 +207,6 @@ fn word_byte<const N: usize>(words: &[u32; N], byte: usize) -> u8 {
     words[byte / 4].to_be_bytes()[byte % 4]
 }
 
-fn words8(bytes: &[u8; 32]) -> [u32; 8] {
-    std::array::from_fn(|i| u32::from_be_bytes(bytes[4 * i..4 * (i + 1)].try_into().unwrap()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,8 +214,15 @@ mod tests {
     #[test]
     fn bridge_r1cs_accepts_a_compression() {
         let setup = BridgeSetup::new(8);
-        let compression = (words8(&SHA256_IV_BYTES), [0u32; 16]);
-        let witness = setup.build_witness(&[compression; 8]);
+        let compression = (
+            std::array::from_fn(|i| {
+                u32::from_be_bytes(SHA256_IV_BYTES[4 * i..4 * (i + 1)].try_into().unwrap())
+            }),
+            [0u32; 16],
+        );
+        let (witness, a, b, _) = setup.build_witness_ab(&[compression; 8]);
         assert!(setup.r1cs.satisfies_packed(&witness));
+        assert_eq!(setup.r1cs.apply_a_packed(&witness), a);
+        assert_eq!(setup.r1cs.apply_b_packed(&witness), b);
     }
 }

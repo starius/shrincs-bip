@@ -4,7 +4,7 @@ use crate::trace::{TraceResult, WiringConstraint, build_stateful_trace};
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_core::field::F128;
-use flock_core::lincheck::{LincheckProof, build_eq_table, pack_z_lincheck_from_packed};
+use flock_core::lincheck::{LincheckProof, build_eq_table};
 use flock_core::pcs::ligerito::LigeritoProfile;
 use flock_core::pcs::{
     BatchOpeningProofLigerito, Commitment, DirectEqInd, PackedDirectClaim, PackedDirectClaimRef,
@@ -67,8 +67,8 @@ pub fn prove_batch_with_profile(
         .try_into()
         .context("too many SHA-256 compressions")?;
     let setup = BridgeSetup::with_profile(compressions.len(), profile);
-    let z_packed = setup.build_witness(&compressions);
-    ensure!(
+    let (z_packed, a_packed, b_packed, z_lincheck) = setup.build_witness_ab(&compressions);
+    debug_assert!(
         setup.r1cs.satisfies_packed(&z_packed),
         "generated bridge witness does not satisfy R1CS"
     );
@@ -76,9 +76,6 @@ pub fn prove_batch_with_profile(
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
     bind_public_batch(&mut challenger, statements, &metadata);
 
-    let a_packed = setup.r1cs.apply_a_packed(&z_packed);
-    let b_packed = setup.r1cs.apply_b_packed(&z_packed);
-    let z_lincheck = pack_z_lincheck_from_packed(&z_packed, setup.r1cs.m, setup.r1cs.k_log);
     let core = flock_prover::prover::prove_fast_core(
         &setup.r1cs,
         &setup.pcs_params,
