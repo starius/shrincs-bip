@@ -28,6 +28,12 @@ pub struct WiringProof {
     pub z_at_point: F128,
 }
 
+#[derive(Clone, Debug)]
+struct SparseWeights {
+    len: usize,
+    entries: Vec<(usize, F128)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchProof {
     pub version: u8,
@@ -284,12 +290,12 @@ fn build_wiring_weights(
     word_count: usize,
     constraints: &[WiringConstraint],
     rho: F128,
-) -> Result<(Vec<F128>, F128)> {
+) -> Result<(SparseWeights, F128)> {
     ensure!(
         word_count.is_power_of_two(),
         "witness word count is not a power of two"
     );
-    let mut weights = vec![F128::ZERO; word_count];
+    let mut raw = Vec::with_capacity(constraints.len() * 2);
     let mut target = F128::ZERO;
     let mut coefficient = F128::ONE;
     for constraint in constraints {
@@ -301,13 +307,13 @@ fn build_wiring_weights(
                     a < word_count && b < word_count,
                     "wiring position out of range"
                 );
-                weights[a] += coefficient;
-                weights[b] += coefficient;
+                raw.push((a, coefficient));
+                raw.push((b, coefficient));
             }
             WiringConstraint::Constant(position, value) => {
                 let position = position.word_index();
                 ensure!(position < word_count, "constant position out of range");
-                weights[position] += coefficient;
+                raw.push((position, coefficient));
                 target += coefficient
                     * F128 {
                         lo: u64::from(value),
@@ -317,48 +323,72 @@ fn build_wiring_weights(
         }
         coefficient *= rho;
     }
-    Ok((weights, target))
+    raw.sort_unstable_by_key(|entry| entry.0);
+    let mut entries: Vec<(usize, F128)> = Vec::with_capacity(raw.len());
+    for (index, value) in raw {
+        if let Some((last_index, last_value)) = entries.last_mut()
+            && *last_index == index
+        {
+            *last_value += value;
+        } else {
+            entries.push((index, value));
+        }
+    }
+    entries.retain(|entry| entry.1 != F128::ZERO);
+    Ok((
+        SparseWeights {
+            len: word_count,
+            entries,
+        },
+        target,
+    ))
 }
 
 fn prove_wiring(
-    mut weights: Vec<F128>,
+    mut weights: SparseWeights,
     mut witness: Vec<F128>,
     target: F128,
     challenger: &mut impl Challenger,
 ) -> (WiringProof, Vec<F128>) {
-    assert_eq!(weights.len(), witness.len());
-    assert!(weights.len().is_power_of_two());
+    assert_eq!(weights.len, witness.len());
+    assert!(weights.len.is_power_of_two());
     let honest = weights
+        .entries
         .iter()
-        .zip(&witness)
-        .fold(F128::ZERO, |sum, (&w, &z)| sum + w * z);
+        .fold(F128::ZERO, |sum, &(index, weight)| {
+            sum + weight * witness[index]
+        });
     assert_eq!(honest, target, "SHRINCS trace violates a wiring constraint");
 
-    let rounds_count = weights.len().trailing_zeros() as usize;
+    let rounds_count = weights.len.trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(rounds_count);
     let mut sampled = Vec::with_capacity(rounds_count);
     for _ in 0..rounds_count {
-        let half = weights.len() / 2;
+        let half = weights.len / 2;
+        let pairs = pair_sparse_weights(&weights);
         let mut q1 = F128::ZERO;
         let mut qinf = F128::ZERO;
-        for i in 0..half {
-            let (w0, w1) = (weights[i], weights[i + half]);
-            let (z0, z1) = (witness[i], witness[i + half]);
+        for &(index, w0, w1) in &pairs {
+            let (z0, z1) = (witness[index], witness[index + half]);
             q1 += w1 * z1;
             qinf += (w1 + w0) * (z1 + z0);
         }
         challenger.observe_f128(q1);
         challenger.observe_f128(qinf);
         let r = challenger.sample_f128();
+        weights.entries = pairs
+            .into_iter()
+            .filter_map(|(index, w0, w1)| {
+                let value = w0 + r * (w1 + w0);
+                (value != F128::ZERO).then_some((index, value))
+            })
+            .collect();
+        weights.len = half;
         for i in 0..half {
-            let w0 = weights[i];
-            let w1 = weights[i + half];
             let z0 = witness[i];
             let z1 = witness[i + half];
-            weights[i] = w0 + r * (w1 + w0);
             witness[i] = z0 + r * (z1 + z0);
         }
-        weights.truncate(half);
         witness.truncate(half);
         rounds.push((q1, qinf));
         sampled.push(r);
@@ -378,11 +408,11 @@ fn prove_wiring(
 
 fn verify_wiring(
     proof: &WiringProof,
-    weights: Vec<F128>,
+    weights: SparseWeights,
     target: F128,
     challenger: &mut impl Challenger,
 ) -> Result<Vec<F128>> {
-    let rounds_count = weights.len().trailing_zeros() as usize;
+    let rounds_count = weights.len.trailing_zeros() as usize;
     ensure!(
         proof.rounds.len() == rounds_count,
         "wrong wiring sumcheck round count"
@@ -402,7 +432,7 @@ fn verify_wiring(
     for (round, r) in sampled.into_iter().enumerate() {
         point[rounds_count - 1 - round] = r;
     }
-    let weight_at_point = evaluate_mle(weights, &point);
+    let weight_at_point = evaluate_sparse_mle(weights, &point);
     ensure!(
         claim == weight_at_point * proof.z_at_point,
         "wiring sumcheck final check failed"
@@ -410,18 +440,59 @@ fn verify_wiring(
     Ok(point)
 }
 
-fn evaluate_mle(mut values: Vec<F128>, point: &[F128]) -> F128 {
-    assert_eq!(values.len(), 1usize << point.len());
-    for &r in point.iter().rev() {
-        let half = values.len() / 2;
-        for i in 0..half {
-            let low = values[i];
-            let high = values[i + half];
-            values[i] = low + r * (high + low);
-        }
-        values.truncate(half);
+fn pair_sparse_weights(weights: &SparseWeights) -> Vec<(usize, F128, F128)> {
+    let half = weights.len / 2;
+    let split = weights.entries.partition_point(|entry| entry.0 < half);
+    let low = &weights.entries[..split];
+    let high = &weights.entries[split..];
+    let mut pairs = Vec::with_capacity(low.len() + high.len());
+    let (mut low_index, mut high_index) = (0, 0);
+    while low_index < low.len() || high_index < high.len() {
+        let low_key = low.get(low_index).map(|entry| entry.0);
+        let high_key = high.get(high_index).map(|entry| entry.0 - half);
+        let index = match (low_key, high_key) {
+            (Some(low), Some(high)) => low.min(high),
+            (Some(low), None) => low,
+            (None, Some(high)) => high,
+            (None, None) => unreachable!(),
+        };
+        let w0 = if low_key == Some(index) {
+            let value = low[low_index].1;
+            low_index += 1;
+            value
+        } else {
+            F128::ZERO
+        };
+        let w1 = if high_key == Some(index) {
+            let value = high[high_index].1;
+            high_index += 1;
+            value
+        } else {
+            F128::ZERO
+        };
+        pairs.push((index, w0, w1));
     }
-    values[0]
+    pairs
+}
+
+fn evaluate_sparse_mle(mut weights: SparseWeights, point: &[F128]) -> F128 {
+    assert_eq!(weights.len, 1usize << point.len());
+    for &r in point.iter().rev() {
+        let pairs = pair_sparse_weights(&weights);
+        weights.entries = pairs
+            .into_iter()
+            .filter_map(|(index, low, high)| {
+                let value = low + r * (high + low);
+                (value != F128::ZERO).then_some((index, value))
+            })
+            .collect();
+        weights.len /= 2;
+    }
+    weights
+        .entries
+        .first()
+        .map(|entry| entry.1)
+        .unwrap_or(F128::ZERO)
 }
 
 fn quirky_outer(point: &flock_core::lincheck::QuirkyPoint) -> Vec<F128> {
@@ -439,16 +510,20 @@ mod tests {
     fn wiring_sumcheck_roundtrip() {
         let mut challenger = FsChallenger::new(b"wiring-test");
         let witness = (0..16).map(|i| F128 { lo: i, hi: 0 }).collect::<Vec<_>>();
-        let weights = (0..16)
+        let entries = (0..16)
             .map(|i| F128 {
                 lo: i * 3 + 1,
                 hi: 0,
             })
+            .enumerate()
             .collect::<Vec<_>>();
+        let weights = SparseWeights { len: 16, entries };
         let target = weights
+            .entries
             .iter()
-            .zip(&witness)
-            .fold(F128::ZERO, |sum, (&w, &z)| sum + w * z);
+            .fold(F128::ZERO, |sum, &(index, weight)| {
+                sum + weight * witness[index]
+            });
         let (proof, point) = prove_wiring(weights.clone(), witness, target, &mut challenger);
         let mut verifier = FsChallenger::new(b"wiring-test");
         let verified = verify_wiring(&proof, weights, target, &mut verifier).unwrap();
