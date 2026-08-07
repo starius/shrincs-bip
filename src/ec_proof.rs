@@ -54,7 +54,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
     let mut challenger = FsChallenger::new(PROOF_DOMAIN);
     let (proof, commitment) = batch.circuit.prove(&mut challenger);
     Ok(EcOpeningProof {
-        version: 2,
+        version: 3,
         opening_root: batch.opening_root,
         commitment,
         proof,
@@ -62,7 +62,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
 }
 
 pub fn verify_ec_openings(output_keys: &[[u8; 32]], proof: &EcOpeningProof) -> Result<()> {
-    ensure!(proof.version == 2, "unsupported EC opening proof version");
+    ensure!(proof.version == 3, "unsupported EC opening proof version");
     ensure!(!output_keys.is_empty(), "empty EC opening batch");
     for output_key in output_keys {
         even_point_coordinates(output_key)?;
