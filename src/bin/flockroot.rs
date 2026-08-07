@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use flockroot_shrincs::{
-    BatchProof, BatchStatement, BlockAuthorization, FlockrootBlockProof, prove_batch, prove_block,
-    verify_batch, verify_block,
+    BatchProof, BatchStatement, BlockAuthorization, FlockrootBlockProof, LigeritoProfile,
+    prove_batch_with_profile, prove_block_with_profile, verify_batch_with_profile,
+    verify_block_with_profile,
 };
 use serde::Serialize;
 use std::{path::PathBuf, time::Instant};
@@ -15,6 +17,23 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProfileArg {
+    Fast,
+    Slim,
+    Secure,
+}
+
+impl From<ProfileArg> for LigeritoProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Fast => Self::Fast,
+            ProfileArg::Slim => Self::Slim,
+            ProfileArg::Secure => Self::Secure,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     Prove {
@@ -22,24 +41,32 @@ enum Command {
         statements: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long, value_enum, default_value = "fast")]
+        profile: ProfileArg,
     },
     Verify {
         #[arg(long)]
         statements: PathBuf,
         #[arg(long)]
         proof: PathBuf,
+        #[arg(long, value_enum, default_value = "fast")]
+        profile: ProfileArg,
     },
     ProveBlock {
         #[arg(long)]
         authorizations: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long, value_enum, default_value = "fast")]
+        profile: ProfileArg,
     },
     VerifyBlock {
         #[arg(long)]
         authorizations: PathBuf,
         #[arg(long)]
         proof: PathBuf,
+        #[arg(long, value_enum, default_value = "fast")]
+        profile: ProfileArg,
     },
     InspectBlock {
         #[arg(long)]
@@ -48,6 +75,8 @@ enum Command {
     BenchFlockSha {
         #[arg(long)]
         compressions: usize,
+        #[arg(long, value_enum, default_value = "fast")]
+        profile: ProfileArg,
     },
 }
 
@@ -64,9 +93,13 @@ fn main() -> Result<()> {
     let _ = flock_core::init_perf_thread_pool();
     let cli = Cli::parse();
     match cli.command {
-        Command::Prove { statements, output } => {
+        Command::Prove {
+            statements,
+            output,
+            profile,
+        } => {
             let statements = read_statements(&statements)?;
-            let proof = prove_batch(&statements)?;
+            let proof = prove_batch_with_profile(&statements, profile.into())?;
             let encoded = flockroot_shrincs::wire::encode(&proof)?;
             std::fs::write(&output, &encoded)
                 .with_context(|| format!("write {}", output.display()))?;
@@ -77,23 +110,28 @@ fn main() -> Result<()> {
                 encoded.len()
             );
         }
-        Command::Verify { statements, proof } => {
+        Command::Verify {
+            statements,
+            proof,
+            profile,
+        } => {
             let statements = read_statements(&statements)?;
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
             let proof: BatchProof = flockroot_shrincs::wire::decode(&bytes)?;
-            verify_batch(&statements, &proof)?;
+            verify_batch_with_profile(&statements, &proof, profile.into())?;
             println!("verified {} signatures", statements.len());
         }
         Command::ProveBlock {
             authorizations,
             output,
+            profile,
         } => {
             let bytes = std::fs::read(&authorizations)
                 .with_context(|| format!("read {}", authorizations.display()))?;
             let authorizations: Vec<BlockAuthorization> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", authorizations.display()))?;
-            let proof = prove_block(&authorizations)?;
+            let proof = prove_block_with_profile(&authorizations, profile.into())?;
             let encoded = flockroot_shrincs::wire::encode(&proof)?;
             std::fs::write(&output, &encoded)
                 .with_context(|| format!("write {}", output.display()))?;
@@ -106,6 +144,7 @@ fn main() -> Result<()> {
         Command::VerifyBlock {
             authorizations,
             proof,
+            profile,
         } => {
             let bytes = std::fs::read(&authorizations)
                 .with_context(|| format!("read {}", authorizations.display()))?;
@@ -118,7 +157,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|authorization| (authorization.output_key, authorization.message))
                 .collect::<Vec<_>>();
-            verify_block(&expected, &proof)?;
+            verify_block_with_profile(&expected, &proof, profile.into())?;
             println!("verified {} Flockroot spends", expected.len());
         }
         Command::InspectBlock { proof } => {
@@ -165,12 +204,15 @@ fn main() -> Result<()> {
                     .unwrap_or(0)
             );
         }
-        Command::BenchFlockSha { compressions } => {
+        Command::BenchFlockSha {
+            compressions,
+            profile,
+        } => {
             use flock_core::challenger::FsChallenger;
             use flock_prover::r1cs_hashes::sha2::Sha256HybridSetup;
 
             anyhow::ensure!(compressions > 0, "compressions must be positive");
-            let setup = Sha256HybridSetup::new(compressions);
+            let setup = Sha256HybridSetup::with_profile(compressions, profile.into());
             let inputs = vec![([0u32; 8], [0u32; 16]); compressions];
             let mut prover_challenger = FsChallenger::new(b"flockroot-sha-benchmark-v0");
             let started = Instant::now();

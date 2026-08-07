@@ -6,6 +6,13 @@ pub mod shrincs;
 pub mod trace;
 pub mod wire;
 
-pub use proof::{BatchProof, BatchStatement, prove_batch, verify_batch};
-pub use protocol::{BlockAuthorization, FlockrootBlockProof, prove_block, verify_block};
+pub use flock_core::pcs::ligerito::LigeritoProfile;
+pub use proof::{
+    BatchProof, BatchStatement, prove_batch, prove_batch_with_profile, verify_batch,
+    verify_batch_with_profile,
+};
+pub use protocol::{
+    BlockAuthorization, FlockrootBlockProof, prove_block, prove_block_with_profile, verify_block,
+    verify_block_with_profile,
+};
 pub use shrincs::{ShrincsPublicKey, StatefulMetadata, StatefulSignature};

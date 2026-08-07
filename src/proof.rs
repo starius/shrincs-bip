@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_core::field::F128;
 use flock_core::lincheck::{LincheckProof, build_eq_table, pack_z_lincheck_from_packed};
+use flock_core::pcs::ligerito::LigeritoProfile;
 use flock_core::pcs::{
     BatchOpeningProofLigerito, Commitment, DirectEqInd, PackedDirectClaim, PackedDirectClaimRef,
 };
@@ -40,6 +41,13 @@ pub struct BatchProof {
 }
 
 pub fn prove_batch(statements: &[BatchStatement]) -> Result<BatchProof> {
+    prove_batch_with_profile(statements, LigeritoProfile::Fast)
+}
+
+pub fn prove_batch_with_profile(
+    statements: &[BatchStatement],
+    profile: LigeritoProfile,
+) -> Result<BatchProof> {
     ensure!(!statements.is_empty(), "empty SHRINCS batch");
     let traces = statements
         .iter()
@@ -58,7 +66,7 @@ pub fn prove_batch(statements: &[BatchStatement]) -> Result<BatchProof> {
         .len()
         .try_into()
         .context("too many SHA-256 compressions")?;
-    let setup = BridgeSetup::new(compressions.len());
+    let setup = BridgeSetup::with_profile(compressions.len(), profile);
     let z_packed = setup.build_witness(&compressions);
     ensure!(
         setup.r1cs.satisfies_packed(&z_packed),
@@ -127,6 +135,14 @@ pub fn prove_batch(statements: &[BatchStatement]) -> Result<BatchProof> {
 }
 
 pub fn verify_batch(statements: &[BatchStatement], proof: &BatchProof) -> Result<()> {
+    verify_batch_with_profile(statements, proof, LigeritoProfile::Fast)
+}
+
+pub fn verify_batch_with_profile(
+    statements: &[BatchStatement],
+    proof: &BatchProof,
+    profile: LigeritoProfile,
+) -> Result<()> {
     ensure!(
         proof.version == 0,
         "unsupported proof version {}",
@@ -157,7 +173,11 @@ pub fn verify_batch(statements: &[BatchStatement], proof: &BatchProof) -> Result
         compressions.len() == proof.compression_count as usize,
         "compression count mismatch"
     );
-    let setup = BridgeSetup::new(compressions.len());
+    let setup = BridgeSetup::with_profile(compressions.len(), profile);
+    ensure!(
+        crate::wire::encode(&proof.commitment.params)? == crate::wire::encode(&setup.pcs_params)?,
+        "unexpected Flock PCS parameters"
+    );
 
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
     bind_public_batch(&mut challenger, statements, &proof.metadata);

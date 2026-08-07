@@ -4,6 +4,7 @@ use crate::trace::{
     HOUT_BRIDGE_WORD_BASE, MESSAGE_BRIDGE_WORD_BASE,
 };
 use flock_core::field::F128;
+use flock_core::pcs::ligerito::LigeritoProfile;
 use flock_core::pcs::{PcsParams, pack_witness};
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use flock_prover::r1cs_hashes::sha2;
@@ -17,15 +18,19 @@ pub struct BridgeSetup {
 
 impl BridgeSetup {
     pub fn new(compression_count: usize) -> Self {
+        Self::with_profile(compression_count, LigeritoProfile::Fast)
+    }
+
+    pub fn with_profile(compression_count: usize, profile: LigeritoProfile) -> Self {
         assert!(compression_count > 0);
         let slots = compression_count.max(8).next_power_of_two();
         let n_log = slots.trailing_zeros() as usize;
         let r1cs = build_bridge_r1cs(n_log);
         let pcs_params = PcsParams {
             m: r1cs.m,
-            log_inv_rate: 1,
+            log_inv_rate: profile.log_inv_rate(),
             log_batch_size: 6,
-            profile: Default::default(),
+            profile,
             merkle_hash: Default::default(),
         };
         Self {

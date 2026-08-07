@@ -1,6 +1,9 @@
-use crate::proof::{BatchProof, BatchStatement, prove_batch, verify_batch};
+use crate::proof::{
+    BatchProof, BatchStatement, prove_batch_with_profile, verify_batch_with_profile,
+};
 use crate::shrincs::{ShrincsPublicKey, StatefulSignature};
 use anyhow::{Context, Result, ensure};
+use flock_core::pcs::ligerito::LigeritoProfile;
 use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +45,13 @@ pub struct FlockrootBlockProof {
 }
 
 pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlockProof> {
+    prove_block_with_profile(authorizations, LigeritoProfile::Fast)
+}
+
+pub fn prove_block_with_profile(
+    authorizations: &[BlockAuthorization],
+    profile: LigeritoProfile,
+) -> Result<FlockrootBlockProof> {
     ensure!(
         !authorizations.is_empty(),
         "empty Flockroot authorization batch"
@@ -68,7 +78,7 @@ pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlo
             signature: authorization.signature.clone(),
         });
     }
-    let shrincs_proof = prove_batch(&statements)?;
+    let shrincs_proof = prove_batch_with_profile(&statements, profile)?;
     Ok(FlockrootBlockProof {
         version: 0,
         authorizations: public,
@@ -77,6 +87,14 @@ pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlo
 }
 
 pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockProof) -> Result<()> {
+    verify_block_with_profile(expected, proof, LigeritoProfile::Fast)
+}
+
+pub fn verify_block_with_profile(
+    expected: &[([u8; 32], [u8; 32])],
+    proof: &FlockrootBlockProof,
+    profile: LigeritoProfile,
+) -> Result<()> {
     ensure!(proof.version == 0, "unsupported Flockroot proof version");
     ensure!(
         expected.len() == proof.authorizations.len(),
@@ -99,7 +117,7 @@ pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockPro
             signature: StatefulSignature { bytes: Vec::new() },
         });
     }
-    verify_batch(&statements, &proof.shrincs_proof)
+    verify_batch_with_profile(&statements, &proof.shrincs_proof, profile)
 }
 
 pub fn derive_output_key(

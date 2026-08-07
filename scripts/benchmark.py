@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--authorizations", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--sizes", default="1,2,4,8,16")
+    parser.add_argument("--profile", choices=("fast", "slim", "secure"), default="fast")
     args = parser.parse_args()
 
     authorizations = json.loads(args.authorizations.read_text())
@@ -41,6 +42,8 @@ def main():
                 str(authorization_path),
                 "--output",
                 str(proof_path),
+                "--profile",
+                args.profile,
             ])
             verify_seconds = timed([
                 args.cli,
@@ -49,6 +52,8 @@ def main():
                 str(authorization_path),
                 "--proof",
                 str(proof_path),
+                "--profile",
+                args.profile,
             ])
             results.append({
                 "statements": size,
