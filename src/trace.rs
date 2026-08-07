@@ -1,8 +1,12 @@
 use crate::shrincs::{
-    FXMSS_HEIGHT, HASH_SIZE, SF_FXMSS_TREE, SF_WOTS_C_GRIND, SF_WOTS_C_HASH, SF_WOTS_C_PK,
-    SHA256_IV_BYTES, ShrincsError, ShrincsPublicKey, StatefulMetadata, StatefulSignature,
-    WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT, compress_bytes, indexes_from_grind, sha256,
-    shared_midstate, verify_stateful,
+    FORS_DIGEST_SIZE, FORS_SIGNATURE_SIZE, FXMSS_HEIGHT, HASH_SIZE, HYPERTREE_SIGNATURE_SIZE,
+    SF_FXMSS_TREE, SF_WOTS_C_GRIND, SF_WOTS_C_HASH, SF_WOTS_C_PK, SHA256_IV_BYTES, SL_FORS_ROOTS,
+    SL_FORS_TREE, SL_WOTS_TW_HASH, SL_WOTS_TW_PK, SL_XMSS_TREE, SPHX_FORS_COUNT, SPHX_FORS_HEIGHT,
+    SPHX_LAYER_COUNT, SPHX_XMSS_HEIGHT, SPHX_XMSS_SIGNATURE_SIZE, STATELESS_SIGNATURE_SIZE,
+    ShrincsError, ShrincsPublicKey, SignatureMetadata, StatefulMetadata, StatefulSignature,
+    StatelessMetadata, WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT, WOTS_TW_CHAIN_BITS,
+    WOTS_TW_CHAINS_SIZE, base_2b, compress_bytes, indexes_from_grind, sha256, shared_midstate,
+    verify_stateful, verify_stateless, wots_tw_message_to_indexes,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -52,7 +56,7 @@ pub enum WiringConstraint {
 pub struct TraceResult {
     pub compressions: Vec<Compression>,
     pub constraints: Vec<WiringConstraint>,
-    pub metadata: StatefulMetadata,
+    pub metadata: SignatureMetadata,
 }
 
 #[derive(Clone, Debug)]
@@ -429,7 +433,251 @@ fn build_stateful_trace_inner(
     Ok(TraceResult {
         compressions: builder.compressions,
         constraints: builder.constraints,
-        metadata,
+        metadata: SignatureMetadata::Stateful(metadata),
+    })
+}
+
+pub fn build_stateless_trace(
+    public_key: &ShrincsPublicKey,
+    message: &[u8],
+    signature: Option<&StatefulSignature>,
+    expected_metadata: Option<&StatelessMetadata>,
+) -> Result<TraceResult, ShrincsError> {
+    build_stateless_trace_inner(public_key, message, signature, expected_metadata, None)
+}
+
+pub fn build_stateless_committed_trace(
+    public_key: &ShrincsPublicKey,
+    internal_key: &[u8; 32],
+    tap_tweak: &[u8; 32],
+    message: &[u8],
+    signature: Option<&StatefulSignature>,
+    expected_metadata: Option<&StatelessMetadata>,
+) -> Result<TraceResult, ShrincsError> {
+    build_stateless_trace_inner(
+        public_key,
+        message,
+        signature,
+        expected_metadata,
+        Some((internal_key, tap_tweak)),
+    )
+}
+
+fn build_stateless_trace_inner(
+    public_key: &ShrincsPublicKey,
+    message: &[u8],
+    signature: Option<&StatefulSignature>,
+    expected_metadata: Option<&StatelessMetadata>,
+    committed_taproot: Option<(&[u8; 32], &[u8; 32])>,
+) -> Result<TraceResult, ShrincsError> {
+    let (metadata, signature_bytes) = if let Some(signature) = signature {
+        let metadata = verify_stateless(public_key, message, signature)?;
+        if let Some(expected) = expected_metadata {
+            if &metadata != expected {
+                return Err(ShrincsError::InvalidGrinding);
+            }
+        }
+        (metadata, signature.bytes.clone())
+    } else {
+        (
+            expected_metadata
+                .cloned()
+                .ok_or(ShrincsError::StatelessSignatureLength(0))?,
+            vec![0u8; STATELESS_SIGNATURE_SIZE],
+        )
+    };
+
+    debug_assert_eq!(signature_bytes.len(), STATELESS_SIGNATURE_SIZE);
+    let fors_signature = &signature_bytes[HASH_SIZE..HASH_SIZE + FORS_SIGNATURE_SIZE];
+    let hypertree_signature = &signature_bytes[HASH_SIZE + FORS_SIGNATURE_SIZE
+        ..HASH_SIZE + FORS_SIGNATURE_SIZE + HYPERTREE_SIGNATURE_SIZE];
+
+    let mut builder = TraceBuilder::new();
+    let committed_key = committed_taproot.is_some();
+    let pk_seed = if committed_key {
+        builder.private(&public_key.pk_seed)
+    } else {
+        builder.constants(&public_key.pk_seed)
+    };
+    let sl_root = if committed_key {
+        builder.private(&public_key.sl_root)
+    } else {
+        builder.constants(&public_key.sl_root)
+    };
+    let sf_root = if committed_key {
+        builder.private(&public_key.sf_root)
+    } else {
+        builder.constants(&public_key.sf_root)
+    };
+    let prefix_state = if committed_key {
+        let mut block = pk_seed.clone();
+        block.extend(builder.constants(&[0u8; 48]));
+        let iv = builder.constants(&SHA256_IV_BYTES);
+        builder.record_compression(&iv, &block)
+    } else {
+        builder.constants(&shared_midstate(&public_key.pk_seed))
+    };
+
+    if let Some((internal_key, tap_tweak)) = committed_taproot {
+        let mut leaf = builder.constants(&[0]);
+        leaf.extend(pk_seed.clone());
+        leaf.extend(sl_root.clone());
+        leaf.extend(sf_root.clone());
+        let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
+        let leaf_hash = builder.hash_from_state(leaf_state, leaf, 64);
+
+        let mut tweak_message = builder.constants(internal_key);
+        tweak_message.extend(leaf_hash);
+        let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
+        let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
+        builder.bind_output(&tweak_hash, tap_tweak);
+    }
+
+    let r = builder.private(&signature_bytes[..HASH_SIZE]);
+    let mut inner_message = r.clone();
+    inner_message.extend(pk_seed.clone());
+    inner_message.extend(sl_root.clone());
+    inner_message.extend(builder.constants(&[0u8, 0u8]));
+    inner_message.extend(sf_root);
+    inner_message.extend(builder.constants(message));
+    let inner_digest = builder.hash(inner_message);
+
+    let mut outer_message = r;
+    outer_message.extend(pk_seed.clone());
+    outer_message.extend(inner_digest);
+    outer_message.extend(builder.constants(&[0u8; 4]));
+    let message_digest = builder.hash(outer_message);
+    builder.bind_output(&message_digest, &metadata.message_digest);
+
+    let fors_indexes = base_2b::<SPHX_FORS_COUNT>(
+        &metadata.message_digest[..FORS_DIGEST_SIZE],
+        SPHX_FORS_HEIGHT,
+    );
+    let mut tree_index_bytes = [0u8; 8];
+    tree_index_bytes[3..]
+        .copy_from_slice(&metadata.message_digest[FORS_DIGEST_SIZE..FORS_DIGEST_SIZE + 5]);
+    let mut tree_index = u64::from_be_bytes(tree_index_bytes) & ((1u64 << 36) - 1);
+    let leaf_offset = FORS_DIGEST_SIZE + 5;
+    let mut leaf_index = u16::from_be_bytes(
+        metadata.message_digest[leaf_offset..leaf_offset + 2]
+            .try_into()
+            .unwrap(),
+    ) as u32
+        & ((1 << SPHX_XMSS_HEIGHT) - 1);
+
+    let mut adrs = [0u8; 22];
+    adrs[1..9].copy_from_slice(&tree_index.to_be_bytes());
+    adrs[10..14].copy_from_slice(&leaf_index.to_be_bytes());
+    let mut offset = 0usize;
+    let mut roots = Vec::with_capacity(SPHX_FORS_COUNT * HASH_SIZE);
+    for (tree, &index) in fors_indexes.iter().enumerate() {
+        let mut node_index = (tree as u32) * (1 << SPHX_FORS_HEIGHT) + index;
+        adrs[9] = SL_FORS_TREE;
+        adrs[14..18].fill(0);
+        adrs[18..22].copy_from_slice(&node_index.to_be_bytes());
+        let mut rest = builder.constants(&adrs);
+        rest.extend(builder.private(&fors_signature[offset..offset + HASH_SIZE]));
+        offset += HASH_SIZE;
+        let mut node =
+            builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+        for height in 0..SPHX_FORS_HEIGHT {
+            adrs[14..18].copy_from_slice(&((height + 1) as u32).to_be_bytes());
+            adrs[18..22].copy_from_slice(&(node_index >> 1).to_be_bytes());
+            let sibling = builder.private(&fors_signature[offset..offset + HASH_SIZE]);
+            offset += HASH_SIZE;
+            let mut children = Vec::with_capacity(HASH_SIZE * 2);
+            if ((index >> height) & 1) == 1 {
+                children.extend(sibling);
+                children.extend(node);
+            } else {
+                children.extend(node);
+                children.extend(sibling);
+            }
+            let mut rest = builder.constants(&adrs);
+            rest.extend(children);
+            node = builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+            node_index >>= 1;
+        }
+        roots.extend(node);
+    }
+    debug_assert_eq!(offset, FORS_SIGNATURE_SIZE);
+    adrs[9] = SL_FORS_ROOTS;
+    adrs[14..22].fill(0);
+    let mut rest = builder.constants(&adrs);
+    rest.extend(roots);
+    let mut signed_message =
+        builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+    builder.bind_output(&signed_message, &metadata.layer_messages[0]);
+
+    for layer in 0..SPHX_LAYER_COUNT {
+        let layer_signature = &hypertree_signature
+            [layer * SPHX_XMSS_SIGNATURE_SIZE..(layer + 1) * SPHX_XMSS_SIGNATURE_SIZE];
+        let wots_signature = &layer_signature[..WOTS_TW_CHAINS_SIZE];
+        let authentication_path = &layer_signature[WOTS_TW_CHAINS_SIZE..];
+        let indexes = wots_tw_message_to_indexes(&metadata.layer_messages[layer]);
+
+        adrs.fill(0);
+        adrs[0] = layer as u8;
+        adrs[1..9].copy_from_slice(&tree_index.to_be_bytes());
+        adrs[10..14].copy_from_slice(&leaf_index.to_be_bytes());
+        let mut tips = Vec::with_capacity(WOTS_TW_CHAINS_SIZE);
+        for (chain, &start) in indexes.iter().enumerate() {
+            adrs[14..18].copy_from_slice(&(chain as u32).to_be_bytes());
+            let mut node =
+                builder.private(&wots_signature[chain * HASH_SIZE..(chain + 1) * HASH_SIZE]);
+            for hash_index in start..((1 << WOTS_TW_CHAIN_BITS) - 1) as u32 {
+                adrs[9] = SL_WOTS_TW_HASH;
+                adrs[18..22].copy_from_slice(&hash_index.to_be_bytes());
+                let mut rest = builder.constants(&adrs);
+                rest.extend(node);
+                node =
+                    builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+            }
+            tips.extend(node);
+        }
+        adrs[9] = SL_WOTS_TW_PK;
+        adrs[14..22].fill(0);
+        let mut rest = builder.constants(&adrs);
+        rest.extend(tips);
+        let mut node =
+            builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+
+        adrs[9] = SL_XMSS_TREE;
+        adrs[10..14].fill(0);
+        for height in 0..SPHX_XMSS_HEIGHT {
+            adrs[14..18].copy_from_slice(&((height + 1) as u32).to_be_bytes());
+            adrs[18..22].copy_from_slice(&(leaf_index >> (height + 1)).to_be_bytes());
+            let sibling =
+                builder.private(&authentication_path[height * HASH_SIZE..(height + 1) * HASH_SIZE]);
+            let mut children = Vec::with_capacity(HASH_SIZE * 2);
+            if ((leaf_index >> height) & 1) == 1 {
+                children.extend(sibling);
+                children.extend(node);
+            } else {
+                children.extend(node);
+                children.extend(sibling);
+            }
+            let mut rest = builder.constants(&adrs);
+            rest.extend(children);
+            node = builder.hash_from_state(prefix_state.clone(), rest, 64)[..HASH_SIZE].to_vec();
+        }
+        signed_message = node;
+        if layer + 1 < SPHX_LAYER_COUNT {
+            builder.bind_output(&signed_message, &metadata.layer_messages[layer + 1]);
+            leaf_index = (tree_index & ((1 << SPHX_XMSS_HEIGHT) - 1)) as u32;
+            tree_index >>= SPHX_XMSS_HEIGHT;
+        }
+    }
+    if committed_key {
+        builder.bind_symbols(&signed_message, &sl_root);
+    } else {
+        builder.bind_output(&signed_message, &public_key.sl_root);
+    }
+
+    Ok(TraceResult {
+        compressions: builder.compressions,
+        constraints: builder.constraints,
+        metadata: SignatureMetadata::Stateless(metadata),
     })
 }
 

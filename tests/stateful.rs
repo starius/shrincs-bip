@@ -1,6 +1,6 @@
 use flockroot_shrincs::BatchStatement;
 use flockroot_shrincs::protocol::{pq_root, tap_tweak};
-use flockroot_shrincs::shrincs::verify_stateful;
+use flockroot_shrincs::shrincs::{SignatureMetadata, verify_stateful};
 use flockroot_shrincs::trace::{build_stateful_committed_trace, build_stateful_trace};
 
 fn vector() -> BatchStatement {
@@ -28,7 +28,7 @@ fn matches_python_reference_vector() {
         None,
     )
     .unwrap();
-    assert_eq!(trace.metadata, metadata);
+    assert_eq!(trace.metadata, SignatureMetadata::Stateful(metadata));
     assert_eq!(trace.compressions.len(), 258);
     assert!(!trace.constraints.is_empty());
 }
@@ -67,13 +67,16 @@ fn committed_key_trace_hides_the_key_but_binds_its_pq_root() {
         sl_root: [0; 16],
         sf_root: [0; 16],
     };
+    let SignatureMetadata::Stateful(prover_metadata) = &prover_trace.metadata else {
+        panic!("expected stateful metadata");
+    };
     let verifier_trace = build_stateful_committed_trace(
         &hidden_key,
         &internal_key,
         &tweak,
         &statement.message,
         None,
-        Some(&prover_trace.metadata),
+        Some(prover_metadata),
     )
     .unwrap();
 

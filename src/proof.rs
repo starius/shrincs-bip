@@ -1,7 +1,10 @@
 use crate::bridge::BridgeSetup;
-use crate::shrincs::{ShrincsPublicKey, StatefulMetadata, StatefulSignature};
+use crate::shrincs::{
+    STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
+};
 use crate::trace::{
     TraceResult, WiringConstraint, build_stateful_committed_trace, build_stateful_trace,
+    build_stateless_committed_trace, build_stateless_trace,
 };
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
@@ -90,7 +93,7 @@ struct SparseWeights {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchProof {
     pub version: u8,
-    pub metadata: Vec<StatefulMetadata>,
+    pub metadata: Vec<SignatureMetadata>,
     pub compression_count: u32,
     pub commitment: Commitment,
     pub zerocheck: ZerocheckProof,
@@ -149,21 +152,38 @@ fn prove_batch_inner(
     ensure!(!inputs.is_empty(), "empty SHRINCS batch");
     let traces = inputs
         .iter()
-        .map(|input| match input.public.taproot_opening {
-            Some((internal_key, tap_tweak)) => build_stateful_committed_trace(
-                input.public_key,
-                internal_key,
-                tap_tweak,
-                input.public.message,
-                Some(input.signature),
-                None,
-            ),
-            None => build_stateful_trace(
-                input.public_key,
-                input.public.message,
-                Some(input.signature),
-                None,
-            ),
+        .map(|input| {
+            let stateless = input.signature.bytes.len() == STATELESS_SIGNATURE_SIZE;
+            match (input.public.taproot_opening, stateless) {
+                (Some((internal_key, tap_tweak)), true) => build_stateless_committed_trace(
+                    input.public_key,
+                    internal_key,
+                    tap_tweak,
+                    input.public.message,
+                    Some(input.signature),
+                    None,
+                ),
+                (Some((internal_key, tap_tweak)), false) => build_stateful_committed_trace(
+                    input.public_key,
+                    internal_key,
+                    tap_tweak,
+                    input.public.message,
+                    Some(input.signature),
+                    None,
+                ),
+                (None, true) => build_stateless_trace(
+                    input.public_key,
+                    input.public.message,
+                    Some(input.signature),
+                    None,
+                ),
+                (None, false) => build_stateful_trace(
+                    input.public_key,
+                    input.public.message,
+                    Some(input.signature),
+                    None,
+                ),
+            }
         })
         .map(|trace| trace.context("build stateful SHRINCS trace"))
         .collect::<Result<Vec<_>>>()?;
@@ -299,16 +319,34 @@ fn verify_batch_inner(
         .iter()
         .zip(&proof.metadata)
         .map(|(input, metadata)| {
-            match input.taproot_opening {
-                Some((internal_key, tap_tweak)) => build_stateful_committed_trace(
-                    &hidden_key,
-                    internal_key,
-                    tap_tweak,
+            match (input.taproot_opening, metadata) {
+                (Some((internal_key, tap_tweak)), SignatureMetadata::Stateful(metadata)) => {
+                    build_stateful_committed_trace(
+                        &hidden_key,
+                        internal_key,
+                        tap_tweak,
+                        input.message,
+                        None,
+                        Some(metadata),
+                    )
+                }
+                (Some((internal_key, tap_tweak)), SignatureMetadata::Stateless(metadata)) => {
+                    build_stateless_committed_trace(
+                        &hidden_key,
+                        internal_key,
+                        tap_tweak,
+                        input.message,
+                        None,
+                        Some(metadata),
+                    )
+                }
+                (None, SignatureMetadata::Stateful(metadata)) => build_stateful_trace(
+                    input.public_key.expect("public-key mode requires a key"),
                     input.message,
                     None,
                     Some(metadata),
                 ),
-                None => build_stateful_trace(
+                (None, SignatureMetadata::Stateless(metadata)) => build_stateless_trace(
                     input.public_key.expect("public-key mode requires a key"),
                     input.message,
                     None,
@@ -380,7 +418,7 @@ fn combine_traces(
 ) -> Result<(
     Vec<crate::trace::Compression>,
     Vec<WiringConstraint>,
-    Vec<StatefulMetadata>,
+    Vec<SignatureMetadata>,
 )> {
     let mut compressions = Vec::new();
     let mut constraints = Vec::new();
@@ -419,7 +457,7 @@ fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstra
 fn bind_public_batch(
     challenger: &mut impl Challenger,
     statements: &[BatchPublicInput<'_>],
-    metadata: &[StatefulMetadata],
+    metadata: &[SignatureMetadata],
     mode: BatchMode,
 ) {
     challenger.observe_label(b"flockroot-public-batch-v0");
@@ -436,10 +474,22 @@ fn bind_public_batch(
         }
         challenger.observe_bytes(&(statement.message.len() as u64).to_le_bytes());
         challenger.observe_bytes(statement.message);
-        challenger.observe_bytes(&metadata.leaf_index.to_be_bytes());
-        challenger.observe_bytes(&metadata.counter.to_be_bytes());
-        challenger.observe_bytes(&[metadata.leaf_depth]);
-        challenger.observe_bytes(&metadata.grind_digest);
+        match metadata {
+            SignatureMetadata::Stateful(metadata) => {
+                challenger.observe_bytes(&[0]);
+                challenger.observe_bytes(&metadata.leaf_index.to_be_bytes());
+                challenger.observe_bytes(&metadata.counter.to_be_bytes());
+                challenger.observe_bytes(&[metadata.leaf_depth]);
+                challenger.observe_bytes(&metadata.grind_digest);
+            }
+            SignatureMetadata::Stateless(metadata) => {
+                challenger.observe_bytes(&[1]);
+                challenger.observe_bytes(&metadata.message_digest);
+                for layer_message in &metadata.layer_messages {
+                    challenger.observe_bytes(layer_message);
+                }
+            }
+        }
     }
 }
 
