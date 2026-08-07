@@ -28,6 +28,7 @@ pub struct BatchStatement {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) struct CommittedKeyStatement {
     pub public_key: ShrincsPublicKey,
     pub output_key: [u8; 32],
@@ -41,6 +42,7 @@ pub(crate) struct CommittedKeyStatement {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) struct CommittedKeyPublicStatement {
     pub output_key: [u8; 32],
     pub opening_root: [u8; 32],
@@ -65,6 +67,7 @@ struct CommittedPrivateInput<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // CommittedKey is retained for the two-PCS baseline.
 enum BatchMode {
     PublicKey,
     CommittedKey,
@@ -148,6 +151,7 @@ pub fn prove_batch_with_profile(
     prove_batch_inner(&inputs, BatchMode::PublicKey, profile)
 }
 
+#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) fn prove_committed_key_batch_with_profile(
     statements: &[CommittedKeyStatement],
     profile: LigeritoProfile,
@@ -326,6 +330,7 @@ pub fn verify_batch_with_profile(
     verify_batch_inner(&inputs, BatchMode::PublicKey, proof, profile)
 }
 
+#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) fn verify_committed_key_batch_with_profile(
     statements: &[CommittedKeyPublicStatement],
     proof: &BatchProof,
