@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use flock_core::challenger::FsChallenger;
 use flock_core::pcs::Commitment;
 use flock_core::proof::R1csProofCircuitLigerito;
 use flock_prover::native_secp::{
-    FixedBaseOpening, fixed_base_opening_tree_circuit, fixed_base_opening_tree_verifier,
+    FixedBaseOpening, NativeVerifier, fixed_base_opening_tree_circuit,
+    fixed_base_opening_tree_verifier_template,
 };
 use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,8 @@ use sha2::{Digest, Sha256};
 const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
 const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
 const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v0";
+
+static VERIFIER_CACHE: OnceLock<Mutex<HashMap<usize, Arc<NativeVerifier>>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct EcOpeningWitness {
@@ -62,10 +67,28 @@ pub fn verify_ec_openings(output_keys: &[[u8; 32]], proof: &EcOpeningProof) -> R
     for output_key in output_keys {
         even_point_coordinates(output_key)?;
     }
-    let circuit = fixed_base_opening_tree_verifier(output_keys, &proof.opening_root);
+    let cache = VERIFIER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let verifier = {
+        let cached = cache.lock().expect("EC verifier cache poisoned");
+        cached.get(&output_keys.len()).cloned()
+    }
+    .unwrap_or_else(|| {
+        let built = Arc::new(fixed_base_opening_tree_verifier_template(output_keys.len()));
+        let mut cached = cache.lock().expect("EC verifier cache poisoned");
+        cached
+            .entry(output_keys.len())
+            .or_insert_with(|| Arc::clone(&built))
+            .clone()
+    });
     let mut challenger = FsChallenger::new(PROOF_DOMAIN);
-    circuit
-        .verify(&proof.commitment, &proof.proof, &mut challenger)
+    verifier
+        .verify_opening_statement(
+            output_keys,
+            &proof.opening_root,
+            &proof.commitment,
+            &proof.proof,
+            &mut challenger,
+        )
         .map_err(|error| anyhow::anyhow!("verify native Flock EC opening proof: {error:?}"))
 }
 
