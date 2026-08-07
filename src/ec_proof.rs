@@ -137,7 +137,7 @@ pub fn opening_tree(openings: &[EcOpeningWitness]) -> OpeningTree {
     }
 }
 
-fn native_opening(opening: &EcOpeningWitness) -> Result<FixedBaseOpening> {
+pub(crate) fn native_opening(opening: &EcOpeningWitness) -> Result<FixedBaseOpening> {
     let (internal_x, internal_y) = even_point_coordinates(&opening.internal_key)?;
     let (output_x, output_y) = even_point_coordinates(&opening.output_key)?;
     Ok(FixedBaseOpening {

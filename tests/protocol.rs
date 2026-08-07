@@ -124,8 +124,16 @@ fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
         "block_proof_bytes={proof_bytes} prove_seconds={prove_seconds:.6} verify_seconds={verify_seconds:.6}"
     );
 
+    let mut changed = proof.clone();
+    changed.opening_root[0] ^= 1;
+    assert!(verify_block(&[(output_key, message)], &changed).is_err());
+
+    let mut changed = proof.clone();
+    changed.commitment.root[0] ^= 1;
+    assert!(verify_block(&[(output_key, message)], &changed).is_err());
+
     let mut changed = proof;
-    changed.ec_opening_proof.opening_root[0] ^= 1;
+    changed.proof.fixed_lookup_gkr.layers[0].boundary[0] += flock_core::field::F128::ONE;
     assert!(verify_block(&[(output_key, message)], &changed).is_err());
 }
 
