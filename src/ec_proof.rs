@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
 use flock_core::challenger::FsChallenger;
 use flock_core::pcs::Commitment;
-use flock_core::proof::R1csProofCircuitU64MulGkrLigerito;
+use flock_core::proof::R1csProofCircuitSecpGkrLigerito;
 use flock_prover::native_secp::{
     FixedBaseOpening, NativeVerifier, fixed_base_opening_tree_circuit,
     fixed_base_opening_tree_verifier_template,
@@ -11,10 +9,12 @@ use flock_prover::native_secp::{
 use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
 const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
-const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v1";
+const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v2";
 
 static VERIFIER_CACHE: OnceLock<Mutex<HashMap<usize, Arc<NativeVerifier>>>> = OnceLock::new();
 
@@ -30,7 +30,7 @@ pub struct EcOpeningProof {
     pub version: u8,
     pub opening_root: [u8; 32],
     pub commitment: Commitment,
-    pub proof: R1csProofCircuitU64MulGkrLigerito,
+    pub proof: R1csProofCircuitSecpGkrLigerito,
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +54,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
     let mut challenger = FsChallenger::new(PROOF_DOMAIN);
     let (proof, commitment) = batch.circuit.prove(&mut challenger);
     Ok(EcOpeningProof {
-        version: 4,
+        version: 5,
         opening_root: batch.opening_root,
         commitment,
         proof,
@@ -62,7 +62,7 @@ pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof
 }
 
 pub fn verify_ec_openings(output_keys: &[[u8; 32]], proof: &EcOpeningProof) -> Result<()> {
-    ensure!(proof.version == 4, "unsupported EC opening proof version");
+    ensure!(proof.version == 5, "unsupported EC opening proof version");
     ensure!(!output_keys.is_empty(), "empty EC opening batch");
     for output_key in output_keys {
         even_point_coordinates(output_key)?;
