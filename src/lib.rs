@@ -3,6 +3,7 @@ pub mod ec_proof;
 pub mod ffi;
 pub mod proof;
 pub mod protocol;
+pub mod recoverable;
 pub mod shrincs;
 pub mod trace;
 pub mod wire;
