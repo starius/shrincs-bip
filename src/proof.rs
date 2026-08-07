@@ -3,8 +3,8 @@ use crate::shrincs::{
     STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
 };
 use crate::trace::{
-    TraceResult, WiringConstraint, build_stateful_committed_trace, build_stateful_trace,
-    build_stateless_committed_trace, build_stateless_trace,
+    CommittedTaprootOpening, TraceResult, WiringConstraint, build_stateful_committed_trace,
+    build_stateful_trace, build_stateless_committed_trace, build_stateless_trace,
 };
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
@@ -17,7 +17,7 @@ use flock_core::pcs::{
 use flock_core::zerocheck::ZerocheckProof;
 use serde::{Deserialize, Serialize};
 
-const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v0";
+const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchStatement {
@@ -30,17 +30,38 @@ pub struct BatchStatement {
 #[derive(Clone, Debug)]
 pub(crate) struct CommittedKeyStatement {
     pub public_key: ShrincsPublicKey,
+    pub output_key: [u8; 32],
     pub internal_key: [u8; 32],
     pub tap_tweak: [u8; 32],
+    pub opening_root: [u8; 32],
+    pub opening_path: Vec<[u8; 32]>,
+    pub opening_index: usize,
     pub message: Vec<u8>,
     pub signature: StatefulSignature,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CommittedKeyPublicStatement {
-    pub internal_key: [u8; 32],
-    pub tap_tweak: [u8; 32],
+    pub output_key: [u8; 32],
+    pub opening_root: [u8; 32],
+    pub opening_index: usize,
+    pub opening_depth: usize,
     pub message: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct CommittedPublicInput<'a> {
+    output_key: &'a [u8; 32],
+    opening_root: &'a [u8; 32],
+    opening_index: usize,
+    opening_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CommittedPrivateInput<'a> {
+    internal_key: &'a [u8; 32],
+    tap_tweak: &'a [u8; 32],
+    opening_path: &'a [[u8; 32]],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,14 +74,14 @@ impl BatchMode {
     fn version(self) -> u8 {
         match self {
             Self::PublicKey => 0,
-            Self::CommittedKey => 1,
+            Self::CommittedKey => 2,
         }
     }
 
     fn transcript_label(self) -> &'static [u8] {
         match self {
             Self::PublicKey => b"flockroot-public-keys-v0",
-            Self::CommittedKey => b"flockroot-committed-keys-v0",
+            Self::CommittedKey => b"flockroot-committed-keys-v1",
         }
     }
 }
@@ -68,12 +89,13 @@ impl BatchMode {
 #[derive(Clone, Copy)]
 struct BatchPublicInput<'a> {
     public_key: Option<&'a ShrincsPublicKey>,
-    taproot_opening: Option<(&'a [u8; 32], &'a [u8; 32])>,
+    taproot_opening: Option<CommittedPublicInput<'a>>,
     message: &'a [u8],
 }
 
 struct BatchProverInput<'a> {
     public: BatchPublicInput<'a>,
+    private_opening: Option<CommittedPrivateInput<'a>>,
     public_key: &'a ShrincsPublicKey,
     signature: &'a StatefulSignature,
 }
@@ -118,6 +140,7 @@ pub fn prove_batch_with_profile(
                 taproot_opening: None,
                 message: &statement.message,
             },
+            private_opening: None,
             public_key: &statement.public_key,
             signature: &statement.signature,
         })
@@ -134,9 +157,19 @@ pub(crate) fn prove_committed_key_batch_with_profile(
         .map(|statement| BatchProverInput {
             public: BatchPublicInput {
                 public_key: None,
-                taproot_opening: Some((&statement.internal_key, &statement.tap_tweak)),
+                taproot_opening: Some(CommittedPublicInput {
+                    output_key: &statement.output_key,
+                    opening_root: &statement.opening_root,
+                    opening_index: statement.opening_index,
+                    opening_depth: statement.opening_path.len(),
+                }),
                 message: &statement.message,
             },
+            private_opening: Some(CommittedPrivateInput {
+                internal_key: &statement.internal_key,
+                tap_tweak: &statement.tap_tweak,
+                opening_path: &statement.opening_path,
+            }),
             public_key: &statement.public_key,
             signature: &statement.signature,
         })
@@ -154,35 +187,50 @@ fn prove_batch_inner(
         .iter()
         .map(|input| {
             let stateless = input.signature.bytes.len() == STATELESS_SIGNATURE_SIZE;
-            match (input.public.taproot_opening, stateless) {
-                (Some((internal_key, tap_tweak)), true) => build_stateless_committed_trace(
+            match (
+                input.public.taproot_opening,
+                input.private_opening,
+                stateless,
+            ) {
+                (Some(public), Some(private), true) => build_stateless_committed_trace(
                     input.public_key,
-                    internal_key,
-                    tap_tweak,
+                    CommittedTaprootOpening {
+                        internal_key: private.internal_key,
+                        tap_tweak: private.tap_tweak,
+                        opening_root: public.opening_root,
+                        opening_path: private.opening_path,
+                        opening_index: public.opening_index,
+                    },
                     input.public.message,
                     Some(input.signature),
                     None,
                 ),
-                (Some((internal_key, tap_tweak)), false) => build_stateful_committed_trace(
+                (Some(public), Some(private), false) => build_stateful_committed_trace(
                     input.public_key,
-                    internal_key,
-                    tap_tweak,
+                    CommittedTaprootOpening {
+                        internal_key: private.internal_key,
+                        tap_tweak: private.tap_tweak,
+                        opening_root: public.opening_root,
+                        opening_path: private.opening_path,
+                        opening_index: public.opening_index,
+                    },
                     input.public.message,
                     Some(input.signature),
                     None,
                 ),
-                (None, true) => build_stateless_trace(
+                (None, None, true) => build_stateless_trace(
                     input.public_key,
                     input.public.message,
                     Some(input.signature),
                     None,
                 ),
-                (None, false) => build_stateful_trace(
+                (None, None, false) => build_stateful_trace(
                     input.public_key,
                     input.public.message,
                     Some(input.signature),
                     None,
                 ),
+                _ => unreachable!("committed-key public and private inputs must be paired"),
             }
         })
         .map(|trace| trace.context("build stateful SHRINCS trace"))
@@ -287,7 +335,12 @@ pub(crate) fn verify_committed_key_batch_with_profile(
         .iter()
         .map(|statement| BatchPublicInput {
             public_key: None,
-            taproot_opening: Some((&statement.internal_key, &statement.tap_tweak)),
+            taproot_opening: Some(CommittedPublicInput {
+                output_key: &statement.output_key,
+                opening_root: &statement.opening_root,
+                opening_index: statement.opening_index,
+                opening_depth: statement.opening_depth,
+            }),
             message: &statement.message,
         })
         .collect::<Vec<_>>();
@@ -320,21 +373,33 @@ fn verify_batch_inner(
         .zip(&proof.metadata)
         .map(|(input, metadata)| {
             match (input.taproot_opening, metadata) {
-                (Some((internal_key, tap_tweak)), SignatureMetadata::Stateful(metadata)) => {
+                (Some(opening), SignatureMetadata::Stateful(metadata)) => {
+                    let opening_path = vec![[0; 32]; opening.opening_depth];
                     build_stateful_committed_trace(
                         &hidden_key,
-                        internal_key,
-                        tap_tweak,
+                        CommittedTaprootOpening {
+                            internal_key: &[0; 32],
+                            tap_tweak: &[0; 32],
+                            opening_root: opening.opening_root,
+                            opening_path: &opening_path,
+                            opening_index: opening.opening_index,
+                        },
                         input.message,
                         None,
                         Some(metadata),
                     )
                 }
-                (Some((internal_key, tap_tweak)), SignatureMetadata::Stateless(metadata)) => {
+                (Some(opening), SignatureMetadata::Stateless(metadata)) => {
+                    let opening_path = vec![[0; 32]; opening.opening_depth];
                     build_stateless_committed_trace(
                         &hidden_key,
-                        internal_key,
-                        tap_tweak,
+                        CommittedTaprootOpening {
+                            internal_key: &[0; 32],
+                            tap_tweak: &[0; 32],
+                            opening_root: opening.opening_root,
+                            opening_path: &opening_path,
+                            opening_index: opening.opening_index,
+                        },
                         input.message,
                         None,
                         Some(metadata),
@@ -466,9 +531,11 @@ fn bind_public_batch(
     for (statement, metadata) in statements.iter().zip(metadata) {
         match (statement.public_key, statement.taproot_opening) {
             (Some(public_key), None) => challenger.observe_bytes(&public_key.to_bytes()),
-            (None, Some((internal_key, tap_tweak))) => {
-                challenger.observe_bytes(internal_key);
-                challenger.observe_bytes(tap_tweak);
+            (None, Some(opening)) => {
+                challenger.observe_bytes(opening.output_key);
+                challenger.observe_bytes(opening.opening_root);
+                challenger.observe_bytes(&(opening.opening_index as u64).to_le_bytes());
+                challenger.observe_bytes(&(opening.opening_depth as u64).to_le_bytes());
             }
             _ => unreachable!("invalid batch public input"),
         }

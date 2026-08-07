@@ -1,14 +1,7 @@
-use flockroot_shrincs::protocol::{
-    PublicAuthorization, derive_output_key, derive_output_key_from_opening, pq_root, tap_tweak,
-};
+use flockroot_shrincs::protocol::{derive_output_key, derive_output_key_from_opening, pq_root};
 use flockroot_shrincs::{
     BatchStatement, BlockAuthorization, StatefulMetadata, prove_block, verify_block, wire,
 };
-
-const GENERATOR_XONLY: [u8; 32] = [
-    0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
-    0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
-];
 
 fn vector() -> BatchStatement {
     serde_json::from_str::<Vec<BatchStatement>>(include_str!("stateful-vector.json"))
@@ -84,14 +77,7 @@ fn rejects_invalid_internal_key() {
 }
 
 #[test]
-fn public_proof_data_has_compact_canonical_encoding() {
-    let statement = vector();
-    let root = pq_root(&statement.public_key, &[]);
-    let authorization = PublicAuthorization {
-        tap_tweak: tap_tweak(&GENERATOR_XONLY, &root, None),
-    };
-    assert_eq!(wire::encode(&authorization).unwrap().len(), 32);
-
+fn metadata_has_compact_canonical_encoding() {
     let metadata = StatefulMetadata {
         leaf_index: 1,
         counter: 2,
@@ -129,7 +115,7 @@ fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
     verify_block(&[(output_key, message)], &proof).unwrap();
 
     let mut changed = proof;
-    changed.authorizations[0].tap_tweak[0] ^= 1;
+    changed.ec_opening_proof.opening_root[0] ^= 1;
     assert!(verify_block(&[(output_key, message)], &changed).is_err());
 }
 

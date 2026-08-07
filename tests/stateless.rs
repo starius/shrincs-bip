@@ -1,8 +1,11 @@
+use flockroot_shrincs::ec_proof::{EcOpeningWitness, opening_tree};
 use flockroot_shrincs::protocol::{pq_root, tap_tweak};
 use flockroot_shrincs::shrincs::{
     SPHX_LAYER_COUNT, STATELESS_SIGNATURE_SIZE, SignatureMetadata, verify_stateless,
 };
-use flockroot_shrincs::trace::{build_stateless_committed_trace, build_stateless_trace};
+use flockroot_shrincs::trace::{
+    CommittedTaprootOpening, build_stateless_committed_trace, build_stateless_trace,
+};
 use flockroot_shrincs::{BatchStatement, prove_batch, verify_batch};
 
 fn vector() -> BatchStatement {
@@ -52,10 +55,21 @@ fn committed_stateless_trace_hides_the_shrincs_key() {
     let root = pq_root(&statement.public_key, &[]);
     let internal_key = [7; 32];
     let tweak = tap_tweak(&internal_key, &root, None);
+    let tree = opening_tree(&[EcOpeningWitness {
+        output_key: [0; 32],
+        internal_key,
+        tap_tweak: tweak,
+    }]);
+    let opening = CommittedTaprootOpening {
+        internal_key: &internal_key,
+        tap_tweak: &tweak,
+        opening_root: &tree.root,
+        opening_path: &tree.paths[0],
+        opening_index: 0,
+    };
     let prover_trace = build_stateless_committed_trace(
         &statement.public_key,
-        &internal_key,
-        &tweak,
+        opening,
         &statement.message,
         Some(&statement.signature),
         None,
@@ -71,8 +85,7 @@ fn committed_stateless_trace_hides_the_shrincs_key() {
     };
     let verifier_trace = build_stateless_committed_trace(
         &hidden_key,
-        &internal_key,
-        &tweak,
+        opening,
         &statement.message,
         None,
         Some(metadata),

@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod ec_proof;
 pub mod ffi;
 pub mod proof;
 pub mod protocol;

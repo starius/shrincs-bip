@@ -59,6 +59,15 @@ pub struct TraceResult {
     pub metadata: SignatureMetadata,
 }
 
+#[derive(Clone, Copy)]
+pub struct CommittedTaprootOpening<'a> {
+    pub internal_key: &'a [u8; 32],
+    pub tap_tweak: &'a [u8; 32],
+    pub opening_root: &'a [u8; 32],
+    pub opening_path: &'a [[u8; 32]],
+    pub opening_index: usize,
+}
+
 #[derive(Clone, Debug)]
 struct SymbolicByte {
     value: u8,
@@ -255,8 +264,7 @@ pub fn build_stateful_trace(
 
 pub fn build_stateful_committed_trace(
     public_key: &ShrincsPublicKey,
-    internal_key: &[u8; 32],
-    tap_tweak: &[u8; 32],
+    opening: CommittedTaprootOpening<'_>,
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatefulMetadata>,
@@ -266,7 +274,7 @@ pub fn build_stateful_committed_trace(
         message,
         signature,
         expected_metadata,
-        Some((internal_key, tap_tweak)),
+        Some(opening),
     )
 }
 
@@ -275,7 +283,7 @@ fn build_stateful_trace_inner(
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatefulMetadata>,
-    committed_taproot: Option<(&[u8; 32], &[u8; 32])>,
+    committed_taproot: Option<CommittedTaprootOpening<'_>>,
 ) -> Result<TraceResult, ShrincsError> {
     let (metadata, signature_bytes) = if let Some(signature) = signature {
         let metadata = verify_stateful(public_key, message, signature)?;
@@ -339,19 +347,8 @@ fn build_stateful_trace_inner(
         builder.constants(&shared_midstate(&public_key.pk_seed))
     };
 
-    if let Some((internal_key, tap_tweak)) = committed_taproot {
-        let mut leaf = builder.constants(&[0]);
-        leaf.extend(pk_seed.clone());
-        leaf.extend(sl_root.clone());
-        leaf.extend(sf_root.clone());
-        let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
-        let leaf_hash = builder.hash_from_state(leaf_state, leaf, 64);
-
-        let mut tweak_message = builder.constants(internal_key);
-        tweak_message.extend(leaf_hash);
-        let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
-        let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
-        builder.bind_output(&tweak_hash, tap_tweak);
+    if let Some(opening) = committed_taproot {
+        bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening);
     }
 
     let r = builder.private(parsed.r);
@@ -448,8 +445,7 @@ pub fn build_stateless_trace(
 
 pub fn build_stateless_committed_trace(
     public_key: &ShrincsPublicKey,
-    internal_key: &[u8; 32],
-    tap_tweak: &[u8; 32],
+    opening: CommittedTaprootOpening<'_>,
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatelessMetadata>,
@@ -459,7 +455,7 @@ pub fn build_stateless_committed_trace(
         message,
         signature,
         expected_metadata,
-        Some((internal_key, tap_tweak)),
+        Some(opening),
     )
 }
 
@@ -468,7 +464,7 @@ fn build_stateless_trace_inner(
     message: &[u8],
     signature: Option<&StatefulSignature>,
     expected_metadata: Option<&StatelessMetadata>,
-    committed_taproot: Option<(&[u8; 32], &[u8; 32])>,
+    committed_taproot: Option<CommittedTaprootOpening<'_>>,
 ) -> Result<TraceResult, ShrincsError> {
     let (metadata, signature_bytes) = if let Some(signature) = signature {
         let metadata = verify_stateless(public_key, message, signature)?;
@@ -518,19 +514,8 @@ fn build_stateless_trace_inner(
         builder.constants(&shared_midstate(&public_key.pk_seed))
     };
 
-    if let Some((internal_key, tap_tweak)) = committed_taproot {
-        let mut leaf = builder.constants(&[0]);
-        leaf.extend(pk_seed.clone());
-        leaf.extend(sl_root.clone());
-        leaf.extend(sf_root.clone());
-        let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
-        let leaf_hash = builder.hash_from_state(leaf_state, leaf, 64);
-
-        let mut tweak_message = builder.constants(internal_key);
-        tweak_message.extend(leaf_hash);
-        let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
-        let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
-        builder.bind_output(&tweak_hash, tap_tweak);
+    if let Some(opening) = committed_taproot {
+        bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening);
     }
 
     let r = builder.private(&signature_bytes[..HASH_SIZE]);
@@ -687,6 +672,49 @@ fn tagged_hash_midstate(tag: &str) -> [u8; 32] {
     block[0..32].copy_from_slice(&tag_hash);
     block[32..64].copy_from_slice(&tag_hash);
     compress_bytes(&SHA256_IV_BYTES, &block)
+}
+
+fn bind_committed_taproot(
+    builder: &mut TraceBuilder,
+    pk_seed: &[SymbolicByte],
+    sl_root: &[SymbolicByte],
+    sf_root: &[SymbolicByte],
+    opening: CommittedTaprootOpening<'_>,
+) {
+    assert!(opening.opening_index < (1usize << opening.opening_path.len()));
+    let internal_key = builder.private(opening.internal_key);
+    let tap_tweak = builder.private(opening.tap_tweak);
+
+    let mut pq_leaf = builder.constants(&[0]);
+    pq_leaf.extend_from_slice(pk_seed);
+    pq_leaf.extend_from_slice(sl_root);
+    pq_leaf.extend_from_slice(sf_root);
+    let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
+    let pq_root = builder.hash_from_state(leaf_state, pq_leaf, 64);
+
+    let mut tweak_message = internal_key.clone();
+    tweak_message.extend(pq_root);
+    let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
+    let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
+    builder.bind_symbols(&tweak_hash, &tap_tweak);
+
+    let mut opening_leaf = builder.constants(&[0]);
+    opening_leaf.extend(internal_key);
+    opening_leaf.extend(tap_tweak);
+    let mut node = builder.hash(opening_leaf);
+    for (level, sibling) in opening.opening_path.iter().enumerate() {
+        let sibling = builder.private(sibling);
+        let mut branch = builder.constants(&[1]);
+        if (opening.opening_index >> level) & 1 == 0 {
+            branch.extend(node);
+            branch.extend(sibling);
+        } else {
+            branch.extend(sibling);
+            branch.extend(node);
+        }
+        node = builder.hash(branch);
+    }
+    builder.bind_output(&node, opening.opening_root);
 }
 
 fn bytes_to_words8(bytes: &[u8; 32]) -> [u32; 8] {

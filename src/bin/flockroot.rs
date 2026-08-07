@@ -3,6 +3,8 @@ use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use flockroot_shrincs::{
     BatchProof, BatchStatement, BlockAuthorization, FlockrootBlockProof, LigeritoProfile,
+    ec_proof::{EcOpeningWitness, prove_ec_openings, verify_ec_openings},
+    protocol::{derive_output_key, tap_tweak},
     prove_batch_with_profile, prove_block_with_profile, verify_batch_with_profile,
     verify_block_with_profile,
 };
@@ -77,6 +79,10 @@ enum Command {
         compressions: usize,
         #[arg(long, value_enum, default_value = "fast")]
         profile: ProfileArg,
+    },
+    BenchEcOpenings {
+        #[arg(long)]
+        count: usize,
     },
 }
 
@@ -168,7 +174,18 @@ fn main() -> Result<()> {
             let pcs = &batch.pcs_open;
             let lig = &pcs.ligerito;
             println!("block_total={}", bytes.len());
-            println!("authorizations={}", encoded_size(&proof.authorizations)?);
+            println!(
+                "ec_opening_proof={}",
+                encoded_size(&proof.ec_opening_proof)?
+            );
+            println!(
+                "ec_opening_root={}",
+                hex::encode(proof.ec_opening_proof.opening_root)
+            );
+            println!(
+                "ec_proof_bytes={}",
+                proof.ec_opening_proof.proof_bytes.len()
+            );
             println!("shrincs_proof={}", encoded_size(batch)?);
             println!("metadata={}", encoded_size(&batch.metadata)?);
             println!("commitment={}", encoded_size(&batch.commitment)?);
@@ -196,7 +213,7 @@ fn main() -> Result<()> {
                 encoded_size(&lig.sumcheck_transcript)?
             );
             println!("compression_count={}", batch.compression_count);
-            println!("statements={}", proof.authorizations.len());
+            println!("statements={}", batch.metadata.len());
             println!("circuit_m={}", batch.commitment.params.m);
             println!(
                 "circuit_bits={}",
@@ -242,6 +259,53 @@ fn main() -> Result<()> {
             println!("zerocheck_seconds={:.6}", timing.zerocheck_s);
             println!("lincheck_seconds={:.6}", timing.lincheck_s);
             println!("open_seconds={:.6}", timing.open_s);
+        }
+        Command::BenchEcOpenings { count } => {
+            use secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+            anyhow::ensure!(count > 0, "opening count must be positive");
+            let secp = Secp256k1::new();
+            let mut openings = Vec::with_capacity(count);
+            let mut candidate = 1u64;
+            for index in 0..count {
+                let mut pq_root = [0u8; 32];
+                pq_root[24..].copy_from_slice(&(index as u64).to_be_bytes());
+                loop {
+                    let mut secret_bytes = [0u8; 32];
+                    secret_bytes[24..].copy_from_slice(&candidate.to_be_bytes());
+                    candidate += 1;
+                    let secret = SecretKey::from_byte_array(secret_bytes)?;
+                    let internal_key = PublicKey::from_secret_key(&secp, &secret)
+                        .x_only_public_key()
+                        .0
+                        .serialize();
+                    let tweak = tap_tweak(&internal_key, &pq_root, None);
+                    if let Ok(output_key) = derive_output_key(&internal_key, &pq_root, None) {
+                        openings.push(EcOpeningWitness {
+                            output_key,
+                            internal_key,
+                            tap_tweak: tweak,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            let proof = prove_ec_openings(&openings)?;
+            let prove_seconds = started.elapsed().as_secs_f64();
+            let output_keys = openings
+                .iter()
+                .map(|opening| opening.output_key)
+                .collect::<Vec<_>>();
+            let started = Instant::now();
+            verify_ec_openings(&output_keys, &proof)?;
+            let verify_seconds = started.elapsed().as_secs_f64();
+            println!("openings={count}");
+            println!("proof_bytes={}", proof.proof_bytes.len());
+            println!("public_root_bytes=32");
+            println!("prove_seconds={prove_seconds:.6}");
+            println!("verify_seconds={verify_seconds:.6}");
         }
     }
     Ok(())

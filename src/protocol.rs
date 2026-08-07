@@ -1,3 +1,6 @@
+use crate::ec_proof::{
+    EcOpeningProof, EcOpeningWitness, opening_tree, prove_ec_openings, verify_ec_openings,
+};
 use crate::proof::{
     BatchProof, CommittedKeyPublicStatement, CommittedKeyStatement,
     prove_committed_key_batch_with_profile, verify_committed_key_batch_with_profile,
@@ -29,15 +32,9 @@ pub struct BlockAuthorization {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PublicAuthorization {
-    #[serde(with = "hex32")]
-    pub tap_tweak: [u8; 32],
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlockrootBlockProof {
     pub version: u8,
-    pub authorizations: Vec<PublicAuthorization>,
+    pub ec_opening_proof: EcOpeningProof,
     pub shrincs_proof: BatchProof,
 }
 
@@ -53,8 +50,8 @@ pub fn prove_block_with_profile(
         !authorizations.is_empty(),
         "empty Flockroot authorization batch"
     );
-    let mut public = Vec::with_capacity(authorizations.len());
-    let mut statements = Vec::with_capacity(authorizations.len());
+    let mut prepared = Vec::with_capacity(authorizations.len());
+    let mut ec_openings = Vec::with_capacity(authorizations.len());
     for authorization in authorizations {
         ensure!(
             authorization.pq_path.is_empty(),
@@ -75,19 +72,38 @@ pub fn prove_block_with_profile(
             &authorization.internal_key,
             &tap_tweak,
         )?;
-        public.push(PublicAuthorization { tap_tweak });
-        statements.push(CommittedKeyStatement {
-            public_key: authorization.public_key.clone(),
+        ec_openings.push(EcOpeningWitness {
+            output_key: authorization.output_key,
             internal_key: authorization.internal_key,
             tap_tweak,
+        });
+        prepared.push((authorization, tap_tweak));
+    }
+
+    let tree = opening_tree(&ec_openings);
+    let ec_opening_proof = prove_ec_openings(&ec_openings)?;
+    ensure!(
+        ec_opening_proof.opening_root == tree.root,
+        "EC opening proof root mismatch"
+    );
+    let mut statements = Vec::with_capacity(authorizations.len());
+    for (index, (authorization, tap_tweak)) in prepared.into_iter().enumerate() {
+        statements.push(CommittedKeyStatement {
+            public_key: authorization.public_key.clone(),
+            output_key: authorization.output_key,
+            internal_key: authorization.internal_key,
+            tap_tweak,
+            opening_root: tree.root,
+            opening_path: tree.paths[index].clone(),
+            opening_index: index,
             message: authorization.message.to_vec(),
             signature: authorization.signature.clone(),
         });
     }
     let shrincs_proof = prove_committed_key_batch_with_profile(&statements, profile)?;
     Ok(FlockrootBlockProof {
-        version: 1,
-        authorizations: public,
+        version: 2,
+        ec_opening_proof,
         shrincs_proof,
     })
 }
@@ -101,19 +117,23 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 1, "unsupported Flockroot proof version");
+    ensure!(proof.version == 2, "unsupported Flockroot proof version");
     ensure!(
-        expected.len() == proof.authorizations.len(),
+        expected.len() == proof.shrincs_proof.metadata.len(),
         "Flockroot statement count mismatch"
     );
+    ensure!(!expected.is_empty(), "empty Flockroot statement batch");
+    let output_keys = expected.iter().map(|item| item.0).collect::<Vec<_>>();
+    verify_ec_openings(&output_keys, &proof.ec_opening_proof)?;
+
+    let opening_depth = expected.len().next_power_of_two().trailing_zeros() as usize;
     let mut statements = Vec::with_capacity(expected.len());
-    for ((expected_key, expected_message), authorization) in
-        expected.iter().zip(&proof.authorizations)
-    {
-        let internal_key = recover_internal_key(expected_key, &authorization.tap_tweak)?;
+    for (index, (expected_key, expected_message)) in expected.iter().enumerate() {
         statements.push(CommittedKeyPublicStatement {
-            internal_key,
-            tap_tweak: authorization.tap_tweak,
+            output_key: *expected_key,
+            opening_root: proof.ec_opening_proof.opening_root,
+            opening_index: index,
+            opening_depth,
             message: expected_message.to_vec(),
         });
     }
@@ -218,23 +238,6 @@ fn validate_output_opening(
     Ok(())
 }
 
-fn recover_internal_key(output_key: &[u8; 32], tap_tweak: &[u8; 32]) -> Result<[u8; 32]> {
-    let secp = Secp256k1::verification_only();
-    let output_xonly =
-        XOnlyPublicKey::from_byte_array(*output_key).context("invalid Flockroot output key")?;
-    let output = PublicKey::from_x_only_public_key(output_xonly, Parity::Even);
-    let tweak = scalar_from_hash(*tap_tweak)?;
-    let internal = output
-        .add_exp_tweak(&secp, &negate_scalar(tweak))
-        .context("invalid inverse TapTweak")?;
-    let (internal_xonly, parity) = internal.x_only_public_key();
-    ensure!(
-        parity == Parity::Even,
-        "recovered Flockroot internal key has odd Y"
-    );
-    Ok(internal_xonly.serialize())
-}
-
 fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
     let tag_hash = Sha256::digest(tag.as_bytes());
     let mut hasher = Sha256::new();
@@ -246,33 +249,6 @@ fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
 
 fn scalar_from_hash(hash: [u8; 32]) -> Result<Scalar> {
     Scalar::from_be_bytes(hash).map_err(|_| anyhow::anyhow!("tweak exceeds curve order"))
-}
-
-fn negate_scalar(scalar: Scalar) -> Scalar {
-    const CURVE_ORDER: [u8; 32] = [
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36,
-        0x41, 0x41,
-    ];
-    let bytes = scalar.to_be_bytes();
-    if bytes == [0; 32] {
-        return scalar;
-    }
-    let mut negated = [0u8; 32];
-    let mut borrow = 0u16;
-    for index in (0..32).rev() {
-        let minuend = u16::from(CURVE_ORDER[index]);
-        let subtrahend = u16::from(bytes[index]) + borrow;
-        if minuend >= subtrahend {
-            negated[index] = (minuend - subtrahend) as u8;
-            borrow = 0;
-        } else {
-            negated[index] = (minuend + 256 - subtrahend) as u8;
-            borrow = 1;
-        }
-    }
-    debug_assert_eq!(borrow, 0);
-    Scalar::from_be_bytes(negated).expect("n - scalar is a valid scalar")
 }
 
 mod hex32 {

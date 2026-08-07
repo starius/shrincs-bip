@@ -14,6 +14,11 @@ path = "src/bin/flockroot.rs"
 [dependencies]
 anyhow = "1.0"
 bincode = "1.3"
+binius-circuits = { git = "https://github.com/binius-zk/binius64", rev = "a11abb9e64c96159c862e0775fa35dee630c2f09" }
+binius-core = { git = "https://github.com/binius-zk/binius64", rev = "a11abb9e64c96159c862e0775fa35dee630c2f09" }
+binius-examples = { git = "https://github.com/binius-zk/binius64", rev = "a11abb9e64c96159c862e0775fa35dee630c2f09", features = ["rayon"] }
+binius-frontend = { git = "https://github.com/binius-zk/binius64", rev = "a11abb9e64c96159c862e0775fa35dee630c2f09" }
+binius-hash = { git = "https://github.com/binius-zk/binius64", rev = "a11abb9e64c96159c862e0775fa35dee630c2f09", features = ["rayon"] }
 clap = { version = "4.5", features = ["derive"] }
 flock-core = { git = "https://github.com/succinctlabs/flock.git", rev = "879072249e52b8b9054bf0c6a034cec20f8f6fc7" }
 flock-prover = { git = "https://github.com/succinctlabs/flock.git", rev = "879072249e52b8b9054bf0c6a034cec20f8f6fc7" }
