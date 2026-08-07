@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PQ_LEAF_VERSION: u8 = 0;
+pub const BLOCK_PROOF_PROFILE: LigeritoProfile = LigeritoProfile::Slim;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockAuthorization {
@@ -45,7 +46,7 @@ pub struct FlockrootBlockProof {
 }
 
 pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlockProof> {
-    prove_block_with_profile(authorizations, LigeritoProfile::Fast)
+    prove_block_with_profile(authorizations, BLOCK_PROOF_PROFILE)
 }
 
 pub fn prove_block_with_profile(
@@ -87,7 +88,7 @@ pub fn prove_block_with_profile(
 }
 
 pub fn verify_block(expected: &[([u8; 32], [u8; 32])], proof: &FlockrootBlockProof) -> Result<()> {
-    verify_block_with_profile(expected, proof, LigeritoProfile::Fast)
+    verify_block_with_profile(expected, proof, BLOCK_PROOF_PROFILE)
 }
 
 pub fn verify_block_with_profile(

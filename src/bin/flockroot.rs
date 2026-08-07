@@ -57,7 +57,7 @@ enum Command {
         authorizations: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        #[arg(long, value_enum, default_value = "fast")]
+        #[arg(long, value_enum, default_value = "slim")]
         profile: ProfileArg,
     },
     VerifyBlock {
@@ -65,7 +65,7 @@ enum Command {
         authorizations: PathBuf,
         #[arg(long)]
         proof: PathBuf,
-        #[arg(long, value_enum, default_value = "fast")]
+        #[arg(long, value_enum, default_value = "slim")]
         profile: ProfileArg,
     },
     InspectBlock {
