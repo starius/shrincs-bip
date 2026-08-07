@@ -184,7 +184,11 @@ fn main() -> Result<()> {
             );
             println!(
                 "ec_proof_bytes={}",
-                proof.ec_opening_proof.proof_bytes.len()
+                encoded_size(&proof.ec_opening_proof.proof)?
+            );
+            println!(
+                "ec_commitment_bytes={}",
+                encoded_size(&proof.ec_opening_proof.commitment)?
             );
             println!("shrincs_proof={}", encoded_size(batch)?);
             println!("metadata={}", encoded_size(&batch.metadata)?);
@@ -302,7 +306,7 @@ fn main() -> Result<()> {
             verify_ec_openings(&output_keys, &proof)?;
             let verify_seconds = started.elapsed().as_secs_f64();
             println!("openings={count}");
-            println!("proof_bytes={}", proof.proof_bytes.len());
+            println!("proof_bytes={}", encoded_size(&proof)?);
             println!("public_root_bytes=32");
             println!("prove_seconds={prove_seconds:.6}");
             println!("verify_seconds={verify_seconds:.6}");

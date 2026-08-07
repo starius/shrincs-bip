@@ -33,6 +33,7 @@ impl BridgeSetup {
             log_inv_rate: profile.log_inv_rate(),
             log_batch_size: 6,
             profile,
+            num_lanes: None,
             merkle_hash: Default::default(),
         };
         Self {

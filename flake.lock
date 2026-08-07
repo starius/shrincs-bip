@@ -18,6 +18,19 @@
         "type": "github"
       }
     },
+    "flock-secp": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786092284,
+        "narHash": "sha256-K9vCGqSsl3SS4qCSWxbMPNPkANc5Ti2mBx3IFvi3vqY=",
+        "path": "/home/user/flock-secp",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/user/flock-secp",
+        "type": "path"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1785967620,
@@ -37,6 +50,7 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "flock-secp": "flock-secp",
         "nixpkgs": "nixpkgs"
       }
     },

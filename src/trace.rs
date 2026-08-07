@@ -20,6 +20,8 @@ pub const MESSAGE_BRIDGE_WORD_BASE: usize = 256;
 pub const HIN_BRIDGE_WORD_BASE: usize = MESSAGE_BRIDGE_WORD_BASE + 64;
 pub const HOUT_BRIDGE_WORD_BASE: usize = HIN_BRIDGE_WORD_BASE + 32;
 pub const BRIDGE_USEFUL_BITS: usize = (HOUT_BRIDGE_WORD_BASE + 32) * 128;
+const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
+const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeRegion {
@@ -698,13 +700,13 @@ fn bind_committed_taproot(
     let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
     builder.bind_symbols(&tweak_hash, &tap_tweak);
 
-    let mut opening_leaf = builder.constants(&[0]);
+    let mut opening_leaf = builder.constants(OPENING_LEAF_DOMAIN);
     opening_leaf.extend(internal_key);
     opening_leaf.extend(tap_tweak);
     let mut node = builder.hash(opening_leaf);
     for (level, sibling) in opening.opening_path.iter().enumerate() {
         let sibling = builder.private(sibling);
-        let mut branch = builder.constants(&[1]);
+        let mut branch = builder.constants(OPENING_BRANCH_DOMAIN);
         if (opening.opening_index >> level) & 1 == 0 {
             branch.extend(node);
             branch.extend(sibling);

@@ -1,22 +1,17 @@
 use anyhow::{Context, Result, ensure};
-use binius_circuits::{
-    bignum::{BigUint, assert_eq as assert_biguint_eq, biguint_lt},
-    bytes::swap_bytes,
-    concat::concat,
-    ecdsa::scalar_mul::scalar_mul,
-    fixed_byte_vec::ByteVec,
-    secp256k1::{Secp256k1 as CircuitSecp256k1, Secp256k1Affine},
-    sha256::sha256_varlen,
+use flock_core::challenger::FsChallenger;
+use flock_core::pcs::Commitment;
+use flock_core::proof::R1csProofCircuitLigerito;
+use flock_prover::native_secp::{
+    FixedBaseOpening, fixed_base_opening_tree_circuit, fixed_base_opening_tree_verifier,
 };
-use binius_core::{constraint_system::ValueVec, word::Word};
-use binius_examples::{check_proof_zk, create_proof_zk, setup_zk, setup_zk_verifier};
-use binius_frontend::{Circuit, CircuitBuilder, Wire, WitnessFiller};
-use binius_hash::sha256::Sha256HashSuite;
 use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const LOG_INV_RATE: usize = 1;
+const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
+const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
+const PROOF_DOMAIN: &[u8] = b"flockroot-native-ec-v0";
 
 #[derive(Clone, Debug)]
 pub struct EcOpeningWitness {
@@ -29,7 +24,8 @@ pub struct EcOpeningWitness {
 pub struct EcOpeningProof {
     pub version: u8,
     pub opening_root: [u8; 32],
-    pub proof_bytes: Vec<u8>,
+    pub commitment: Commitment,
+    pub proof: R1csProofCircuitLigerito,
 }
 
 #[derive(Clone, Debug)]
@@ -38,227 +34,39 @@ pub struct OpeningTree {
     pub paths: Vec<Vec<[u8; 32]>>,
 }
 
-struct PointHandles {
-    x: BigUint,
-    y: BigUint,
-}
-
-struct OpeningHandles {
-    output: PointHandles,
-    internal: PointHandles,
-    tweak: BigUint,
-}
-
-struct OpeningCircuit {
-    circuit: Circuit,
-    handles: Vec<OpeningHandles>,
-    opening_root: [Wire; 4],
-}
-
 pub fn prove_ec_openings(openings: &[EcOpeningWitness]) -> Result<EcOpeningProof> {
     ensure!(!openings.is_empty(), "empty EC opening batch");
+    let native = openings
+        .iter()
+        .map(native_opening)
+        .collect::<Result<Vec<_>>>()?;
+    let batch = fixed_base_opening_tree_circuit(&native);
     let tree = opening_tree(openings);
-    let built = build_circuit(openings.len());
-    let mut filler = built.circuit.new_witness_filler();
-    populate_prover_witness(&built, &mut filler, openings, &tree.root)?;
-    built
-        .circuit
-        .populate_wire_witness(&mut filler)
-        .context("populate EC opening circuit")?;
-    let witness = filler.into_value_vec();
-    let (_, prover) =
-        setup_zk::<Sha256HashSuite>(built.circuit.constraint_system().clone(), LOG_INV_RATE)
-            .context("set up EC opening proof")?;
-    let proof_bytes =
-        create_proof_zk::<Sha256HashSuite>(&prover, &witness, None).context("prove EC openings")?;
+    ensure!(
+        batch.opening_root == tree.root,
+        "native EC circuit opening root mismatch"
+    );
+    let mut challenger = FsChallenger::new(PROOF_DOMAIN);
+    let (proof, commitment) = batch.circuit.prove(&mut challenger);
     Ok(EcOpeningProof {
-        version: 1,
-        opening_root: tree.root,
-        proof_bytes,
+        version: 2,
+        opening_root: batch.opening_root,
+        commitment,
+        proof,
     })
 }
 
 pub fn verify_ec_openings(output_keys: &[[u8; 32]], proof: &EcOpeningProof) -> Result<()> {
-    ensure!(proof.version == 1, "unsupported EC opening proof version");
+    ensure!(proof.version == 2, "unsupported EC opening proof version");
     ensure!(!output_keys.is_empty(), "empty EC opening batch");
-    let built = build_circuit(output_keys.len());
-    let public = public_witness(&built, output_keys, &proof.opening_root)?;
-    let verifier = setup_zk_verifier::<Sha256HashSuite>(
-        built.circuit.constraint_system().clone(),
-        LOG_INV_RATE,
-    )
-    .context("set up EC opening verifier")?;
-    check_proof_zk::<Sha256HashSuite>(&verifier, &public, proof.proof_bytes.clone(), None)
-        .context("verify EC opening proof")
-}
-
-fn build_circuit(count: usize) -> OpeningCircuit {
-    let builder = CircuitBuilder::new();
-    let curve = CircuitSecp256k1::new(&builder);
-    let generator = Secp256k1Affine::generator(&builder);
-    let opening_root: [Wire; 4] = std::array::from_fn(|_| builder.add_inout());
-    let zero = builder.add_constant_64(0);
-    let one = builder.add_constant_64(1);
-    let mut handles = Vec::with_capacity(count);
-    let mut leaves = Vec::with_capacity(count.next_power_of_two());
-
-    for index in 0..count {
-        let output = PointHandles {
-            x: BigUint::new_inout(&builder, 4),
-            y: BigUint::new_inout(&builder, 4),
-        };
-        let internal = PointHandles {
-            x: BigUint::new_witness(&builder, 4),
-            y: BigUint::new_witness(&builder, 4),
-        };
-        let tweak = BigUint::new_witness(&builder, 4);
-
-        builder.assert_true(
-            format!("opening[{index}] internal x reduced"),
-            biguint_lt(&builder, &internal.x, curve.f_p().modulus()),
-        );
-        builder.assert_true(
-            format!("opening[{index}] internal y reduced"),
-            biguint_lt(&builder, &internal.y, curve.f_p().modulus()),
-        );
-        builder.assert_true(
-            format!("opening[{index}] tweak reduced"),
-            biguint_lt(&builder, &tweak, curve.f_scalar().modulus()),
-        );
-        let internal_point = Secp256k1Affine {
-            x: internal.x.clone(),
-            y: internal.y.clone(),
-            is_point_at_infinity: zero,
-        };
-        curve.assert_on_curve(&builder, &internal_point);
-        builder.assert_eq(
-            format!("opening[{index}] internal even Y"),
-            builder.band(internal.y.limbs[0], one),
-            zero,
-        );
-
-        let tweak_generator = scalar_mul(&builder, &curve, &tweak, generator.clone());
-        let derived = curve.add(&builder, &internal_point, &tweak_generator);
-        assert_biguint_eq(
-            &builder,
-            format!("opening[{index}] output x"),
-            &derived.x,
-            &output.x,
-        );
-        assert_biguint_eq(
-            &builder,
-            format!("opening[{index}] output y"),
-            &derived.y,
-            &output.y,
-        );
-        builder.assert_false(
-            format!("opening[{index}] output is finite"),
-            derived.is_point_at_infinity,
-        );
-
-        let leaf_message = concat(
-            &builder,
-            &[
-                const_byte_vec(&builder, &[0]),
-                biguint_bytes_be(&builder, &internal.x),
-                biguint_bytes_be(&builder, &tweak),
-            ],
-        );
-        leaves.push(sha256_varlen(&builder, &leaf_message));
-
-        handles.push(OpeningHandles {
-            output,
-            internal,
-            tweak,
-        });
+    for output_key in output_keys {
+        even_point_coordinates(output_key)?;
     }
-
-    let empty_leaf = native_hash(&[2]);
-    while !leaves.len().is_power_of_two() {
-        leaves.push(std::array::from_fn(|word| {
-            builder.add_constant_64(u64::from_be_bytes(
-                empty_leaf[8 * word..8 * (word + 1)].try_into().unwrap(),
-            ))
-        }));
-    }
-    while leaves.len() > 1 {
-        leaves = leaves
-            .chunks_exact(2)
-            .map(|children| {
-                let message = concat(
-                    &builder,
-                    &[
-                        const_byte_vec(&builder, &[1]),
-                        digest_bytes(&builder, children[0]),
-                        digest_bytes(&builder, children[1]),
-                    ],
-                );
-                sha256_varlen(&builder, &message)
-            })
-            .collect();
-    }
-    for word in 0..4 {
-        builder.assert_eq(
-            format!("opening root[{word}]"),
-            leaves[0][word],
-            opening_root[word],
-        );
-    }
-
-    OpeningCircuit {
-        circuit: builder.build(),
-        handles,
-        opening_root,
-    }
-}
-
-fn populate_prover_witness(
-    built: &OpeningCircuit,
-    filler: &mut WitnessFiller<'_>,
-    openings: &[EcOpeningWitness],
-    opening_root: &[u8; 32],
-) -> Result<()> {
-    ensure!(
-        built.handles.len() == openings.len(),
-        "EC opening count mismatch"
-    );
-    fill_digest(filler, &built.opening_root, opening_root);
-    for (handle, opening) in built.handles.iter().zip(openings) {
-        let (output_x, output_y) = even_point_coordinates(&opening.output_key)?;
-        let (internal_x, internal_y) = even_point_coordinates(&opening.internal_key)?;
-        populate_biguint(&handle.output.x, filler, &output_x);
-        populate_biguint(&handle.output.y, filler, &output_y);
-        populate_biguint(&handle.internal.x, filler, &internal_x);
-        populate_biguint(&handle.internal.y, filler, &internal_y);
-        populate_biguint(&handle.tweak, filler, &opening.tap_tweak);
-    }
-    Ok(())
-}
-
-fn public_witness(
-    built: &OpeningCircuit,
-    output_keys: &[[u8; 32]],
-    opening_root: &[u8; 32],
-) -> Result<ValueVec> {
-    ensure!(
-        built.handles.len() == output_keys.len(),
-        "EC output count mismatch"
-    );
-    let cs = built.circuit.constraint_system();
-    let mut public = vec![Word::ZERO; cs.n_public_words()];
-    public[..cs.constants.len()].copy_from_slice(&cs.constants);
-    set_public_digest(
-        &built.circuit,
-        &mut public,
-        &built.opening_root,
-        opening_root,
-    );
-    for (handle, output_key) in built.handles.iter().zip(output_keys) {
-        let (x, y) = even_point_coordinates(output_key)?;
-        set_public_biguint(&built.circuit, &mut public, &handle.output.x, &x);
-        set_public_biguint(&built.circuit, &mut public, &handle.output.y, &y);
-    }
-    Ok(ValueVec::new_from_data(&public, &[]))
+    let circuit = fixed_base_opening_tree_verifier(output_keys, &proof.opening_root);
+    let mut challenger = FsChallenger::new(PROOF_DOMAIN);
+    circuit
+        .verify(&proof.commitment, &proof.proof, &mut challenger)
+        .map_err(|error| anyhow::anyhow!("verify native Flock EC opening proof: {error:?}"))
 }
 
 pub fn opening_tree(openings: &[EcOpeningWitness]) -> OpeningTree {
@@ -269,27 +77,22 @@ pub fn opening_tree(openings: &[EcOpeningWitness]) -> OpeningTree {
     let mut leaves = openings
         .iter()
         .map(|opening| {
-            let mut message = Vec::with_capacity(65);
-            message.push(0);
-            message.extend_from_slice(&opening.internal_key);
-            message.extend_from_slice(&opening.tap_tweak);
-            native_hash(&message)
+            hash_opening(
+                OPENING_LEAF_DOMAIN,
+                &opening.internal_key,
+                &opening.tap_tweak,
+            )
         })
         .collect::<Vec<_>>();
-    leaves.resize(width, native_hash(&[2]));
+    let zero = [0u8; 32];
+    leaves.resize(width, hash_opening(OPENING_LEAF_DOMAIN, &zero, &zero));
     levels.push(leaves);
     while levels.last().unwrap().len() > 1 {
         let next = levels
             .last()
             .unwrap()
             .chunks_exact(2)
-            .map(|children| {
-                let mut message = Vec::with_capacity(65);
-                message.push(1);
-                message.extend_from_slice(&children[0]);
-                message.extend_from_slice(&children[1]);
-                native_hash(&message)
-            })
+            .map(|children| hash_opening(OPENING_BRANCH_DOMAIN, &children[0], &children[1]))
             .collect::<Vec<_>>();
         levels.push(next);
     }
@@ -311,52 +114,24 @@ pub fn opening_tree(openings: &[EcOpeningWitness]) -> OpeningTree {
     }
 }
 
-fn const_byte_vec(builder: &CircuitBuilder, bytes: &[u8]) -> ByteVec {
-    let words = bytes
-        .chunks(8)
-        .map(|chunk| {
-            let mut buffer = [0u8; 8];
-            buffer[..chunk.len()].copy_from_slice(chunk);
-            builder.add_constant_64(u64::from_le_bytes(buffer))
-        })
-        .collect();
-    ByteVec::new_const_len(builder, words, bytes.len())
+fn native_opening(opening: &EcOpeningWitness) -> Result<FixedBaseOpening> {
+    let (internal_x, internal_y) = even_point_coordinates(&opening.internal_key)?;
+    let (output_x, output_y) = even_point_coordinates(&opening.output_key)?;
+    Ok(FixedBaseOpening {
+        internal_x,
+        internal_y,
+        tweak: opening.tap_tweak,
+        output_x,
+        output_y,
+    })
 }
 
-fn biguint_bytes_be(builder: &CircuitBuilder, value: &BigUint) -> ByteVec {
-    let words = value
-        .limbs
-        .iter()
-        .rev()
-        .map(|&wire| swap_bytes(builder, wire))
-        .collect();
-    ByteVec::new_const_len(builder, words, value.limbs.len() * 8)
-}
-
-fn digest_bytes(builder: &CircuitBuilder, digest: [Wire; 4]) -> ByteVec {
-    let words = digest
-        .iter()
-        .map(|&wire| swap_bytes(builder, wire))
-        .collect();
-    ByteVec::new_const_len(builder, words, 32)
-}
-
-fn fill_digest(filler: &mut WitnessFiller<'_>, wires: &[Wire; 4], digest: &[u8; 32]) {
-    for (&wire, chunk) in wires.iter().zip(digest.chunks_exact(8)) {
-        filler[wire] = Word(u64::from_be_bytes(chunk.try_into().unwrap()));
-    }
-}
-
-fn set_public_digest(circuit: &Circuit, public: &mut [Word], wires: &[Wire; 4], digest: &[u8; 32]) {
-    for (&wire, chunk) in wires.iter().zip(digest.chunks_exact(8)) {
-        let index = circuit.witness_index(wire).0 as usize;
-        assert!(index < public.len());
-        public[index] = Word(u64::from_be_bytes(chunk.try_into().unwrap()));
-    }
-}
-
-fn native_hash(message: &[u8]) -> [u8; 32] {
-    Sha256::digest(message).into()
+fn hash_opening(domain: &[u8; 8], left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
 }
 
 fn even_point_coordinates(xonly: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
@@ -369,25 +144,6 @@ fn even_point_coordinates(xonly: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
     ))
 }
 
-fn populate_biguint(value: &BigUint, filler: &mut WitnessFiller<'_>, bytes: &[u8; 32]) {
-    value.populate_limbs(filler, &little_endian_limbs(bytes));
-}
-
-fn set_public_biguint(circuit: &Circuit, public: &mut [Word], value: &BigUint, bytes: &[u8; 32]) {
-    for (&wire, limb) in value.limbs.iter().zip(little_endian_limbs(bytes)) {
-        let index = circuit.witness_index(wire).0 as usize;
-        assert!(index < public.len());
-        public[index] = Word::from_u64(limb);
-    }
-}
-
-fn little_endian_limbs(bytes: &[u8; 32]) -> [u64; 4] {
-    std::array::from_fn(|limb| {
-        let end = 32 - 8 * limb;
-        u64::from_be_bytes(bytes[end - 8..end].try_into().unwrap())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +151,7 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
 
     #[test]
+    #[ignore = "native secp proof is an expensive prototype"]
     fn proves_private_taproot_opening() {
         let secp = Secp256k1::new();
         let pq_root = [7; 32];

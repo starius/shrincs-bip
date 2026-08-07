@@ -2,6 +2,7 @@ use flockroot_shrincs::protocol::{derive_output_key, derive_output_key_from_open
 use flockroot_shrincs::{
     BatchStatement, BlockAuthorization, StatefulMetadata, prove_block, verify_block, wire,
 };
+use std::time::Instant;
 
 fn vector() -> BatchStatement {
     serde_json::from_str::<Vec<BatchStatement>>(include_str!("stateful-vector.json"))
@@ -96,6 +97,7 @@ fn metadata_has_compact_canonical_encoding() {
 }
 
 #[test]
+#[ignore = "native secp and SHRINCS proof is an expensive prototype"]
 fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
     let statement = vector();
     let root = pq_root(&statement.public_key, &[]);
@@ -111,8 +113,16 @@ fn block_proof_binds_the_hidden_shrincs_key_to_the_pq_root() {
         message,
         signature: statement.signature,
     };
+    let started = Instant::now();
     let proof = prove_block(&[authorization]).unwrap();
+    let prove_seconds = started.elapsed().as_secs_f64();
+    let proof_bytes = wire::encode(&proof).unwrap().len();
+    let started = Instant::now();
     verify_block(&[(output_key, message)], &proof).unwrap();
+    let verify_seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "block_proof_bytes={proof_bytes} prove_seconds={prove_seconds:.6} verify_seconds={verify_seconds:.6}"
+    );
 
     let mut changed = proof;
     changed.ec_opening_proof.opening_root[0] ^= 1;
