@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use flockroot_shrincs::{
-    BatchProof, BatchStatement, BlockAuthorization, FlockrootBlockProof, LigeritoProfile,
+    BatchProof, BatchStatement, BlockAuthorization, BlockStatement, FlockrootBlockProof,
+    LigeritoProfile,
     ec_proof::{EcOpeningWitness, prove_ec_openings, verify_ec_openings},
     protocol::{derive_output_key, tap_tweak},
     prove_batch_with_profile, prove_block_with_profile, verify_batch_with_profile,
@@ -161,7 +162,11 @@ fn main() -> Result<()> {
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
             let expected = authorizations
                 .iter()
-                .map(|authorization| (authorization.output_key, authorization.message))
+                .map(|authorization| BlockStatement {
+                    output_key: authorization.output_key,
+                    message: authorization.message,
+                    output_signature: authorization.output_signature,
+                })
                 .collect::<Vec<_>>();
             verify_block_with_profile(&expected, &proof, profile.into())?;
             println!("verified {} Flockroot spends", expected.len());
@@ -170,20 +175,17 @@ fn main() -> Result<()> {
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
-            let pcs = &proof.proof.pcs_open;
+            let batch = &proof.shrincs_proof;
+            let pcs = &batch.pcs_open;
             let lig = &pcs.ligerito;
             println!("block_total={}", bytes.len());
-            println!("opening_root={}", hex::encode(proof.opening_root));
-            println!("metadata={}", encoded_size(&proof.metadata)?);
-            println!("commitment={}", encoded_size(&proof.commitment)?);
-            println!("boolean_piop={}", encoded_size(&proof.proof.boolean)?);
-            println!("element_piop={}", encoded_size(&proof.proof.element)?);
-            println!("wiring={}", encoded_size(&proof.proof.wiring)?);
-            println!("u64_mul_gkr={}", encoded_size(&proof.proof.u64_mul_gkr)?);
-            println!(
-                "fixed_lookup_gkr={}",
-                encoded_size(&proof.proof.fixed_lookup_gkr)?
-            );
+            println!("authorizations={}", encoded_size(&proof.authorizations)?);
+            println!("shrincs_proof={}", encoded_size(batch)?);
+            println!("metadata={}", encoded_size(&batch.metadata)?);
+            println!("commitment={}", encoded_size(&batch.commitment)?);
+            println!("zerocheck={}", encoded_size(&batch.zerocheck)?);
+            println!("lincheck={}", encoded_size(&batch.lincheck)?);
+            println!("wiring={}", encoded_size(&batch.wiring)?);
             println!("pcs_open={}", encoded_size(pcs)?);
             println!("ring_switches={}", encoded_size(&pcs.ring_switches)?);
             println!("ligerito={}", encoded_size(lig)?);
@@ -204,12 +206,12 @@ fn main() -> Result<()> {
                 "ligerito_sumcheck={}",
                 encoded_size(&lig.sumcheck_transcript)?
             );
-            println!("compression_count={}", proof.compression_count);
-            println!("statements={}", proof.metadata.len());
-            println!("circuit_m={}", proof.commitment.params.m);
+            println!("compression_count={}", batch.compression_count);
+            println!("statements={}", proof.authorizations.len());
+            println!("circuit_m={}", batch.commitment.params.m);
             println!(
                 "circuit_bits={}",
-                1u64.checked_shl(proof.commitment.params.m as u32)
+                1u64.checked_shl(batch.commitment.params.m as u32)
                     .unwrap_or(0)
             );
         }
@@ -271,8 +273,8 @@ fn main() -> Result<()> {
                         .x_only_public_key()
                         .0
                         .serialize();
-                    let tweak = tap_tweak(&internal_key, &pq_root, None);
-                    if let Ok(output_key) = derive_output_key(&internal_key, &pq_root, None) {
+                    let tweak = tap_tweak(&internal_key, &pq_root);
+                    if let Ok(output_key) = derive_output_key(&internal_key, &pq_root) {
                         openings.push(EcOpeningWitness {
                             output_key,
                             internal_key,

@@ -28,46 +28,37 @@ pub struct BatchStatement {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) struct CommittedKeyStatement {
     pub public_key: ShrincsPublicKey,
-    pub output_key: [u8; 32],
     pub internal_key: [u8; 32],
     pub tap_tweak: [u8; 32],
-    pub opening_root: [u8; 32],
-    pub opening_path: Vec<[u8; 32]>,
-    pub opening_index: usize,
+    pub tap_path: Vec<[u8; 32]>,
+    pub tap_path_order: Vec<u8>,
     pub message: Vec<u8>,
     pub signature: StatefulSignature,
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) struct CommittedKeyPublicStatement {
-    pub output_key: [u8; 32],
-    pub opening_root: [u8; 32],
-    pub opening_index: usize,
-    pub opening_depth: usize,
+    pub internal_key: [u8; 32],
+    pub tap_tweak: [u8; 32],
+    pub tap_path_order: Vec<u8>,
     pub message: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
 struct CommittedPublicInput<'a> {
-    output_key: &'a [u8; 32],
-    opening_root: &'a [u8; 32],
-    opening_index: usize,
-    opening_depth: usize,
+    internal_key: &'a [u8; 32],
+    tap_tweak: &'a [u8; 32],
+    tap_path_order: &'a [u8],
 }
 
 #[derive(Clone, Copy)]
 struct CommittedPrivateInput<'a> {
-    internal_key: &'a [u8; 32],
-    tap_tweak: &'a [u8; 32],
-    opening_path: &'a [[u8; 32]],
+    tap_path: &'a [[u8; 32]],
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // CommittedKey is retained for the two-PCS baseline.
 enum BatchMode {
     PublicKey,
     CommittedKey,
@@ -77,14 +68,14 @@ impl BatchMode {
     fn version(self) -> u8 {
         match self {
             Self::PublicKey => 0,
-            Self::CommittedKey => 2,
+            Self::CommittedKey => 4,
         }
     }
 
     fn transcript_label(self) -> &'static [u8] {
         match self {
             Self::PublicKey => b"flockroot-public-keys-v0",
-            Self::CommittedKey => b"flockroot-committed-keys-v1",
+            Self::CommittedKey => b"flockroot-committed-keys-v2",
         }
     }
 }
@@ -151,28 +142,34 @@ pub fn prove_batch_with_profile(
     prove_batch_inner(&inputs, BatchMode::PublicKey, profile)
 }
 
-#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) fn prove_committed_key_batch_with_profile(
     statements: &[CommittedKeyStatement],
     profile: LigeritoProfile,
 ) -> Result<BatchProof> {
+    for statement in statements {
+        ensure!(
+            statement.tap_path.len() == statement.tap_path_order.len(),
+            "Taproot path/order length mismatch"
+        );
+        ensure!(
+            statement.tap_path_order.iter().all(|order| *order <= 1),
+            "invalid Taproot path order bit"
+        );
+    }
     let inputs = statements
         .iter()
         .map(|statement| BatchProverInput {
             public: BatchPublicInput {
                 public_key: None,
                 taproot_opening: Some(CommittedPublicInput {
-                    output_key: &statement.output_key,
-                    opening_root: &statement.opening_root,
-                    opening_index: statement.opening_index,
-                    opening_depth: statement.opening_path.len(),
+                    internal_key: &statement.internal_key,
+                    tap_tweak: &statement.tap_tweak,
+                    tap_path_order: &statement.tap_path_order,
                 }),
                 message: &statement.message,
             },
             private_opening: Some(CommittedPrivateInput {
-                internal_key: &statement.internal_key,
-                tap_tweak: &statement.tap_tweak,
-                opening_path: &statement.opening_path,
+                tap_path: &statement.tap_path,
             }),
             public_key: &statement.public_key,
             signature: &statement.signature,
@@ -199,11 +196,10 @@ fn prove_batch_inner(
                 (Some(public), Some(private), true) => build_stateless_committed_trace(
                     input.public_key,
                     CommittedTaprootOpening {
-                        internal_key: private.internal_key,
-                        tap_tweak: private.tap_tweak,
-                        opening_root: public.opening_root,
-                        opening_path: private.opening_path,
-                        opening_index: public.opening_index,
+                        internal_key: public.internal_key,
+                        tap_tweak: public.tap_tweak,
+                        tap_path: private.tap_path,
+                        tap_path_order: public.tap_path_order,
                     },
                     input.public.message,
                     Some(input.signature),
@@ -212,11 +208,10 @@ fn prove_batch_inner(
                 (Some(public), Some(private), false) => build_stateful_committed_trace(
                     input.public_key,
                     CommittedTaprootOpening {
-                        internal_key: private.internal_key,
-                        tap_tweak: private.tap_tweak,
-                        opening_root: public.opening_root,
-                        opening_path: private.opening_path,
-                        opening_index: public.opening_index,
+                        internal_key: public.internal_key,
+                        tap_tweak: public.tap_tweak,
+                        tap_path: private.tap_path,
+                        tap_path_order: public.tap_path_order,
                     },
                     input.public.message,
                     Some(input.signature),
@@ -330,21 +325,25 @@ pub fn verify_batch_with_profile(
     verify_batch_inner(&inputs, BatchMode::PublicKey, proof, profile)
 }
 
-#[allow(dead_code)] // Retained as the two-PCS comparison baseline.
 pub(crate) fn verify_committed_key_batch_with_profile(
     statements: &[CommittedKeyPublicStatement],
     proof: &BatchProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
+    for statement in statements {
+        ensure!(
+            statement.tap_path_order.iter().all(|order| *order <= 1),
+            "invalid Taproot path order bit"
+        );
+    }
     let inputs = statements
         .iter()
         .map(|statement| BatchPublicInput {
             public_key: None,
             taproot_opening: Some(CommittedPublicInput {
-                output_key: &statement.output_key,
-                opening_root: &statement.opening_root,
-                opening_index: statement.opening_index,
-                opening_depth: statement.opening_depth,
+                internal_key: &statement.internal_key,
+                tap_tweak: &statement.tap_tweak,
+                tap_path_order: &statement.tap_path_order,
             }),
             message: &statement.message,
         })
@@ -379,15 +378,14 @@ fn verify_batch_inner(
         .map(|(input, metadata)| {
             match (input.taproot_opening, metadata) {
                 (Some(opening), SignatureMetadata::Stateful(metadata)) => {
-                    let opening_path = vec![[0; 32]; opening.opening_depth];
+                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
                     build_stateful_committed_trace(
                         &hidden_key,
                         CommittedTaprootOpening {
-                            internal_key: &[0; 32],
-                            tap_tweak: &[0; 32],
-                            opening_root: opening.opening_root,
-                            opening_path: &opening_path,
-                            opening_index: opening.opening_index,
+                            internal_key: opening.internal_key,
+                            tap_tweak: opening.tap_tweak,
+                            tap_path: &tap_path,
+                            tap_path_order: opening.tap_path_order,
                         },
                         input.message,
                         None,
@@ -395,15 +393,14 @@ fn verify_batch_inner(
                     )
                 }
                 (Some(opening), SignatureMetadata::Stateless(metadata)) => {
-                    let opening_path = vec![[0; 32]; opening.opening_depth];
+                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
                     build_stateless_committed_trace(
                         &hidden_key,
                         CommittedTaprootOpening {
-                            internal_key: &[0; 32],
-                            tap_tweak: &[0; 32],
-                            opening_root: opening.opening_root,
-                            opening_path: &opening_path,
-                            opening_index: opening.opening_index,
+                            internal_key: opening.internal_key,
+                            tap_tweak: opening.tap_tweak,
+                            tap_path: &tap_path,
+                            tap_path_order: opening.tap_path_order,
                         },
                         input.message,
                         None,
@@ -537,10 +534,10 @@ fn bind_public_batch(
         match (statement.public_key, statement.taproot_opening) {
             (Some(public_key), None) => challenger.observe_bytes(&public_key.to_bytes()),
             (None, Some(opening)) => {
-                challenger.observe_bytes(opening.output_key);
-                challenger.observe_bytes(opening.opening_root);
-                challenger.observe_bytes(&(opening.opening_index as u64).to_le_bytes());
-                challenger.observe_bytes(&(opening.opening_depth as u64).to_le_bytes());
+                challenger.observe_bytes(opening.internal_key);
+                challenger.observe_bytes(opening.tap_tweak);
+                challenger.observe_bytes(&(opening.tap_path_order.len() as u64).to_le_bytes());
+                challenger.observe_bytes(opening.tap_path_order);
             }
             _ => unreachable!("invalid batch public input"),
         }

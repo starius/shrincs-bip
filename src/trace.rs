@@ -20,8 +20,6 @@ pub const MESSAGE_BRIDGE_WORD_BASE: usize = 256;
 pub const HIN_BRIDGE_WORD_BASE: usize = MESSAGE_BRIDGE_WORD_BASE + 64;
 pub const HOUT_BRIDGE_WORD_BASE: usize = HIN_BRIDGE_WORD_BASE + 32;
 pub const BRIDGE_USEFUL_BITS: usize = (HOUT_BRIDGE_WORD_BASE + 32) * 128;
-const OPENING_LEAF_DOMAIN: &[u8; 8] = b"FLKRLEAF";
-const OPENING_BRANCH_DOMAIN: &[u8; 8] = b"FLKRBRCH";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeRegion {
@@ -65,9 +63,8 @@ pub struct TraceResult {
 pub struct CommittedTaprootOpening<'a> {
     pub internal_key: &'a [u8; 32],
     pub tap_tweak: &'a [u8; 32],
-    pub opening_root: &'a [u8; 32],
-    pub opening_path: &'a [[u8; 32]],
-    pub opening_index: usize,
+    pub tap_path: &'a [[u8; 32]],
+    pub tap_path_order: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
@@ -683,40 +680,36 @@ fn bind_committed_taproot(
     sf_root: &[SymbolicByte],
     opening: CommittedTaprootOpening<'_>,
 ) {
-    assert!(opening.opening_index < (1usize << opening.opening_path.len()));
-    let internal_key = builder.private(opening.internal_key);
-    let tap_tweak = builder.private(opening.tap_tweak);
+    assert_eq!(opening.tap_path.len(), opening.tap_path_order.len());
+    assert!(opening.tap_path_order.iter().all(|order| *order <= 1));
+    let internal_key = builder.constants(opening.internal_key);
 
     let mut pq_leaf = builder.constants(&[0]);
     pq_leaf.extend_from_slice(pk_seed);
     pq_leaf.extend_from_slice(sl_root);
     pq_leaf.extend_from_slice(sf_root);
     let leaf_state = builder.constants(&tagged_hash_midstate("Flockroot/PQLeaf"));
-    let pq_root = builder.hash_from_state(leaf_state, pq_leaf, 64);
+    let mut tree_root = builder.hash_from_state(leaf_state, pq_leaf, 64);
+
+    let branch_state = builder.constants(&tagged_hash_midstate("TapBranch"));
+    for (sibling, order) in opening.tap_path.iter().zip(opening.tap_path_order) {
+        let sibling = builder.private(sibling);
+        let mut children = Vec::with_capacity(64);
+        if *order == 0 {
+            children.extend(tree_root);
+            children.extend(sibling);
+        } else {
+            children.extend(sibling);
+            children.extend(tree_root);
+        }
+        tree_root = builder.hash_from_state(branch_state.clone(), children, 64);
+    }
 
     let mut tweak_message = internal_key.clone();
-    tweak_message.extend(pq_root);
+    tweak_message.extend(tree_root);
     let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
     let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
-    builder.bind_symbols(&tweak_hash, &tap_tweak);
-
-    let mut opening_leaf = builder.constants(OPENING_LEAF_DOMAIN);
-    opening_leaf.extend(internal_key);
-    opening_leaf.extend(tap_tweak);
-    let mut node = builder.hash(opening_leaf);
-    for (level, sibling) in opening.opening_path.iter().enumerate() {
-        let sibling = builder.private(sibling);
-        let mut branch = builder.constants(OPENING_BRANCH_DOMAIN);
-        if (opening.opening_index >> level) & 1 == 0 {
-            branch.extend(node);
-            branch.extend(sibling);
-        } else {
-            branch.extend(sibling);
-            branch.extend(node);
-        }
-        node = builder.hash(branch);
-    }
-    builder.bind_output(&node, opening.opening_root);
+    builder.bind_output(&tweak_hash, opening.tap_tweak);
 }
 
 fn bytes_to_words8(bytes: &[u8; 32]) -> [u32; 8] {

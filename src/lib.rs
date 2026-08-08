@@ -14,7 +14,7 @@ pub use proof::{
     verify_batch_with_profile,
 };
 pub use protocol::{
-    BLOCK_PROOF_PROFILE, BlockAuthorization, FlockrootBlockProof, prove_block,
+    BLOCK_PROOF_PROFILE, BlockAuthorization, BlockStatement, FlockrootBlockProof, prove_block,
     prove_block_with_profile, verify_block, verify_block_with_profile,
 };
 pub use shrincs::{ShrincsPublicKey, StatefulMetadata, StatefulSignature};

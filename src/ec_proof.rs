@@ -187,8 +187,8 @@ mod tests {
                     .x_only_public_key()
                     .0
                     .serialize();
-                let tweak = tap_tweak(&internal_key, &pq_root, None);
-                derive_output_key(&internal_key, &pq_root, None)
+                let tweak = tap_tweak(&internal_key, &pq_root);
+                derive_output_key(&internal_key, &pq_root)
                     .ok()
                     .map(|output_key| (internal_key, output_key, tweak))
             })

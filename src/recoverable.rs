@@ -21,6 +21,44 @@ pub struct RecoverableKeyPair {
     pub output_parity: Parity,
 }
 
+#[derive(Clone, Debug)]
+pub struct RecoverablePublicOpening {
+    pub output_key: [u8; 32],
+    pub effective_internal_key: PublicKey,
+    pub signed_tweak: [u8; 32],
+    pub output_parity: Parity,
+}
+
+pub fn derive_public_opening(
+    internal_key: [u8; 32],
+    tap_tweak: [u8; 32],
+) -> Result<RecoverablePublicOpening> {
+    let secp = Secp256k1::verification_only();
+    let internal_xonly =
+        XOnlyPublicKey::from_byte_array(internal_key).context("invalid internal key")?;
+    let internal = PublicKey::from_x_only_public_key(internal_xonly, Parity::Even);
+    let tweak = scalar_from_bytes(tap_tweak).context("invalid TapTweak scalar")?;
+    let raw_output = if scalar_is_zero(&tap_tweak) {
+        internal
+    } else {
+        internal
+            .add_exp_tweak(&secp, &tweak)
+            .context("TapTweak produces the point at infinity")?
+    };
+    let (output_xonly, output_parity) = raw_output.x_only_public_key();
+    let (effective_internal_key, signed_tweak) = if output_parity == Parity::Even {
+        (internal, tap_tweak)
+    } else {
+        (internal.negate(&secp), negate_scalar_bytes(tap_tweak))
+    };
+    Ok(RecoverablePublicOpening {
+        output_key: output_xonly.serialize(),
+        effective_internal_key,
+        signed_tweak,
+        output_parity,
+    })
+}
+
 pub fn derive_key_pair(
     internal_secret: [u8; 32],
     tap_tweak: [u8; 32],

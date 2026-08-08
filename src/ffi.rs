@@ -1,4 +1,4 @@
-use crate::protocol::{FlockrootBlockProof, verify_block};
+use crate::protocol::{BlockStatement, FlockrootBlockProof, verify_block};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
@@ -28,14 +28,18 @@ pub unsafe extern "C" fn flockroot_verify_block(
     .unwrap_or(false)
 }
 
-fn parse_expected(bytes: &[u8]) -> Option<Vec<([u8; 32], [u8; 32])>> {
+fn parse_expected(bytes: &[u8]) -> Option<Vec<BlockStatement>> {
     let count = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
-    if bytes.len() != 4 + count.checked_mul(64)? {
+    if bytes.len() != 4 + count.checked_mul(128)? {
         return None;
     }
     let mut expected = Vec::with_capacity(count);
-    for item in bytes[4..].chunks_exact(64) {
-        expected.push((item[0..32].try_into().ok()?, item[32..64].try_into().ok()?));
+    for item in bytes[4..].chunks_exact(128) {
+        expected.push(BlockStatement {
+            output_key: item[0..32].try_into().ok()?,
+            message: item[32..64].try_into().ok()?,
+            output_signature: item[64..128].try_into().ok()?,
+        });
     }
     Some(expected)
 }
