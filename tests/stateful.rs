@@ -60,6 +60,7 @@ fn committed_key_trace_hides_the_key_but_binds_its_pq_root() {
         tap_tweak: &tweak,
         tap_path: &[],
         tap_path_order: &[],
+        bind_tap_tweak: true,
     };
     let prover_trace = build_stateful_committed_trace(
         &statement.public_key,

@@ -57,6 +57,7 @@ pub struct TraceResult {
     pub compressions: Vec<Compression>,
     pub constraints: Vec<WiringConstraint>,
     pub metadata: SignatureMetadata,
+    pub tap_tweak_positions: Option<[BridgePosition; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +66,7 @@ pub struct CommittedTaprootOpening<'a> {
     pub tap_tweak: &'a [u8; 32],
     pub tap_path: &'a [[u8; 32]],
     pub tap_path_order: &'a [u8],
+    pub bind_tap_tweak: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -346,9 +348,8 @@ fn build_stateful_trace_inner(
         builder.constants(&shared_midstate(&public_key.pk_seed))
     };
 
-    if let Some(opening) = committed_taproot {
-        bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening);
-    }
+    let tap_tweak_positions = committed_taproot
+        .map(|opening| bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening));
 
     let r = builder.private(parsed.r);
     let mut adrs = [0u8; 22];
@@ -430,6 +431,7 @@ fn build_stateful_trace_inner(
         compressions: builder.compressions,
         constraints: builder.constraints,
         metadata: SignatureMetadata::Stateful(metadata),
+        tap_tweak_positions,
     })
 }
 
@@ -513,9 +515,8 @@ fn build_stateless_trace_inner(
         builder.constants(&shared_midstate(&public_key.pk_seed))
     };
 
-    if let Some(opening) = committed_taproot {
-        bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening);
-    }
+    let tap_tweak_positions = committed_taproot
+        .map(|opening| bind_committed_taproot(&mut builder, &pk_seed, &sl_root, &sf_root, opening));
 
     let r = builder.private(&signature_bytes[..HASH_SIZE]);
     let mut inner_message = r.clone();
@@ -662,6 +663,7 @@ fn build_stateless_trace_inner(
         compressions: builder.compressions,
         constraints: builder.constraints,
         metadata: SignatureMetadata::Stateless(metadata),
+        tap_tweak_positions,
     })
 }
 
@@ -679,7 +681,7 @@ fn bind_committed_taproot(
     sl_root: &[SymbolicByte],
     sf_root: &[SymbolicByte],
     opening: CommittedTaprootOpening<'_>,
-) {
+) -> [BridgePosition; 32] {
     assert_eq!(opening.tap_path.len(), opening.tap_path_order.len());
     assert!(opening.tap_path_order.iter().all(|order| *order <= 1));
     let internal_key = builder.constants(opening.internal_key);
@@ -709,7 +711,16 @@ fn bind_committed_taproot(
     tweak_message.extend(tree_root);
     let tweak_state = builder.constants(&tagged_hash_midstate("TapTweak"));
     let tweak_hash = builder.hash_from_state(tweak_state, tweak_message, 64);
-    builder.bind_output(&tweak_hash, opening.tap_tweak);
+    let positions = std::array::from_fn(|index| {
+        let Origin::Digest(position) = tweak_hash[index].origin else {
+            unreachable!("TapTweak output has a digest origin")
+        };
+        position
+    });
+    if opening.bind_tap_tweak {
+        builder.bind_output(&tweak_hash, opening.tap_tweak);
+    }
+    positions
 }
 
 fn bytes_to_words8(bytes: &[u8; 32]) -> [u32; 8] {

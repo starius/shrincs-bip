@@ -131,7 +131,7 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     );
 
     let mut changed = proof.clone();
-    changed.authorizations[0].signed_tweak[0] ^= 1;
+    changed.scalar_sum[0] ^= 1;
     assert!(verify_block(&[expected], &changed).is_err());
 
     let mut changed = proof.clone();
@@ -139,6 +139,6 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     assert!(verify_block(&[expected], &changed).is_err());
 
     let mut changed = proof;
-    changed.shrincs_proof.commitment.root[0] ^= 1;
+    changed.commitment.root[0] ^= 1;
     assert!(verify_block(&[expected], &changed).is_err());
 }

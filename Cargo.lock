@@ -437,6 +437,7 @@ dependencies = [
  "flock-core",
  "flock-prover",
  "hex",
+ "num-bigint",
  "rayon",
  "secp256k1",
  "serde",

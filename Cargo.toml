@@ -18,6 +18,7 @@ clap = { version = "4.5", features = ["derive"] }
 flock-core = { path = "../../flock-secp/crates/flock-core" }
 flock-prover = { path = "../../flock-secp/crates/flock-prover" }
 hex = "0.4"
+num-bigint = "0.4"
 rayon = "1.10"
 secp256k1 = { version = "0.31", features = ["global-context", "rand", "serde"] }
 serde = { version = "1.0", features = ["derive"] }

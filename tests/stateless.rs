@@ -59,6 +59,7 @@ fn committed_stateless_trace_hides_the_shrincs_key() {
         tap_tweak: &tweak,
         tap_path: &[],
         tap_path_order: &[],
+        bind_tap_tweak: true,
     };
     let prover_trace = build_stateless_committed_trace(
         &statement.public_key,
