@@ -1,32 +1,20 @@
-# Flockroot prototype report
+# Flockroot explicit-tweak prototype
 
-Flockroot is an experimental SegWit v2 construction with an EC spending path
-and a mandatory companion SHRINCS authorization. The ordinary key-spend
-witness is exactly one 64-byte EC signature. SHRINCS keys and signatures, the
-PQ leaf, its Taproot path, and the individual TapTweaks are private inputs to
-one block-level Flock proof.
+This report describes the active Flockroot prototype. A SegWit v2 key spend
+uses an ordinary BIP-340 signature and publishes the 32-byte signed Taproot
+tweak. A block-level Flock proof verifies the companion SHRINCS authorization
+and the SHA-256 commitment path. Flock does no secp256k1 arithmetic and no
+integer dot product in this version.
 
-The final prototype keeps secp256k1 arithmetic outside Flock. Flock proves the
-SHRINCS and SHA-256 relations and one exact scalar aggregate. Native validation
-checks one batched EC equation. This is substantially smaller and faster than
-the earlier circuit which implemented secp256k1 inside Flock.
+The two earlier constructions are preserved in
+[`ALTERNATIVE-CONSTRUCTIONS.md`](ALTERNATIVE-CONSTRUCTIONS.md):
 
-The implementation supports:
+- secp256k1 arithmetic inside Flock;
+- private tweaks with one exact scalar aggregate and a native EC batch check.
 
-- stateful and stateless SHRINCS authorizations in the same proof;
-- a PQ authorization leaf at any depth in the Taproot tree;
-- ordinary one-input recoverable EC signatures;
-- BIP-459-style full CISA with one recovered key per group;
-- BIP-458-style half CISA with one recovered key per group;
-- ordinary Flockroot script-path spending with a standard control block;
-- ordinary P2TR key-path and script-path transactions in the same block.
+CISA is not part of the active prototype.
 
-A near-limit block with 64 Flockroot key spends, one Flockroot script spend,
-and 16 ordinary P2TR spends was accepted by two disconnected nodes. The key
-spends included 32 ordinary recoverable signatures, full CISA groups of sizes
-1 and 15, and half CISA groups of sizes 1 and 15.
-
-## Address construction
+## Construction
 
 Let:
 
@@ -35,389 +23,278 @@ Let:
 - `path` be zero or more TapBranch siblings;
 - `T = TapTreeRoot(K, path)`;
 - `u = H_TapTweak(x(P) || T)`;
-- `Q = P + u*G` before x-only output normalization.
+- `Q_raw = P + u*G`.
 
-The output is:
+The x-only output point is the even-Y representative of `Q_raw`:
 
 ```text
+Q = Q_raw       if Q_raw has even Y
+Q = -Q_raw      if Q_raw has odd Y
 scriptPubKey = OP_2 <x(Q)>
 ```
 
-The SHRINCS leaf used by this prototype is:
+The value published with the signature is:
+
+```text
+v = u       if Q_raw has even Y
+v = n - u   if Q_raw has odd Y
+```
+
+The default-sighash key-spend witness payload is therefore:
+
+```text
+<BIP340_signature_64 || v_32>                 96 bytes
+```
+
+An explicit sighash byte produces:
+
+```text
+<BIP340_signature_64 || sighash_1 || v_32>    97 bytes
+```
+
+The EC signature is an unmodified BIP-340 signature under `Q`. Native
+validation verifies it first. It then recovers the effective internal point:
+
+```text
+P_effective = Q - v*G
+```
+
+If `P_effective` has even Y, its x-coordinate is `x(P)` and the raw tweak is
+`u = v`. If it has odd Y, its x-coordinate is still `x(P)` and the raw tweak
+is `u = n - v`. These values become public inputs to the Flock verifier.
+
+The SHRINCS leaf is:
 
 ```text
 K = H_Flockroot/PQLeaf(version_0 || shrincs_public_key)
 ```
 
-`K` does not need to be a top-level Taproot sibling. Flock privately hashes the
-leaf through a variable-depth sequence of sorted TapBranch nodes. The proof
-publishes one order bit per level so the verifier can reconstruct the circuit
-shape, but the sibling hashes remain private.
+For every key spend, Flock proves:
 
-Script-path spending is unchanged. It reveals a normal script and control
-block, including every sibling needed to open that script to `Q`. It does not
-trust Flock for the script commitment. For example, the test has a script leaf
-whose control block contains a depth-one sibling that is itself the parent of
-the PQ leaf.
-
-## Ordinary key spend
-
-The ordinary EC signature uses a shifted Schnorr response. With output secret
-`q`, effective internal secret `p`, public nonce `R = r*G`, and
-
-```text
-e = H_Flockroot/challenge(R_x || Q_x || m),
-```
-
-the signer computes:
-
-```text
-s = r - p + e*q mod n.
-```
-
-The verifier recovers the effective internal point directly:
-
-```text
-P_effective = R + e*Q - s*G.
-```
-
-The recovered point parity records whether x-only output normalization negated
-`P` and `u`. The transaction witness remains:
-
-```text
-<64-byte recoverable EC signature>
-```
-
-Nonce derivation commits to the effective internal point, output key, message,
-and a retry counter and uses scheme-specific tags. Tests cover both output
-parities, mutations, and domain separation from BIP-340.
-
-## Hash-only Flock proof
-
-For each key spend, Flock proves:
-
-1. A valid stateful or stateless SHRINCS signature over `m`.
+1. The SHRINCS signature over the transaction sighash is valid.
 2. The hidden SHRINCS public key hashes to `K`.
 3. The hidden TapBranch path hashes `K` to `T`.
-4. `u = H_TapTweak(x(P) || T)`.
-5. The signed TapTweak values contribute to one exact scalar aggregate.
+4. `H_TapTweak(x(P) || T)` is exactly the native-derived raw tweak `u`.
 
-Flock does not prove an elliptic-curve operation. It exposes the exact integer:
+The PQ leaf can occur at any tree depth. Only one path-order byte per level is
+public; sibling hashes stay private. The test varies the private path between
+depth zero and depth four.
 
-```text
-A = sum(alpha_i * v_i)
-```
+If Flock soundness fails, a key spend still needs a valid BIP-340 signature
+under the on-chain output key `Q`. The EC security property does not depend on
+the proof.
 
-where `alpha_i` is a deterministic 128-bit coefficient and:
+## Script spending
 
-```text
-v_i = u_i       when Q_i was not x-only-negated
-v_i = n - u_i   when Q_i was x-only-negated.
-```
+Script-path spending uses the regular Taproot commitment check. It reveals the
+script, internal key, and every Merkle sibling in its control block. None of
+that commitment validation is delegated to Flock.
 
-`A` is encoded as seven 64-bit limbs, or 56 bytes, for every allowed block
-size. Flock wires every private SHA-256 TapTweak output to the scalar
-accumulator and proves the exact, unreduced integer sum. Native validation
-reduces it modulo `n` and checks one equation:
+The regtest workload includes a Flockroot script spend where the sibling in
+the revealed control block is itself the parent of the hidden PQ leaf. This
+checks that the PQ authorization leaf does not need to be a top-level sibling.
 
-```text
-sum(alpha_i * Q_i)
-  = sum(alpha_i * P_effective_i) + (A mod n)*G.
-```
+## Discounted proof transport
 
-The coefficient seed commits to all `(Q, m, P, parity)` statements. The Flock
-transcript commits to the same statements, the path-order data, SHRINCS
-metadata, compression count, and `A`.
-
-This removes the earlier 32-byte public `u_i` value from every spend. Public
-data still has small linear components: one path-order byte per hidden
-TapBranch level and SHRINCS trace-shape metadata per authorization.
-
-If Flock soundness fails, an attacker still needs to satisfy the native EC
-batch equation for the fixed outputs. Turning chosen internal keys and a
-chosen aggregate tweak into the fixed output points requires solving the EC
-relation. A formal reduction for the deterministic batch coefficients is still
-required before treating this as a deployable construction.
-
-## Full and half CISA
-
-CISA groups use the 32-byte output witness program as the coefficient label in
-place of the initially hidden internal public key. This removes the circular
-dependency which would result from hashing the recovered key itself.
-
-### Full aggregation
-
-The final full-aggregation equation is:
+Exactly one Flockroot key spend carries the block proof as a second witness
+element:
 
 ```text
-s*G = R + sum(c_i * P_i).
+[
+  <BIP340_signature || signed_tweak>,
+  <"FLOCKRT\0" || carrier_version_u8 || block_proof>
+]
 ```
 
-The list hash and each `c_i` commit to every `(Q_i, m_i)` label and to `R`.
-One omitted key is recovered as:
+Other Flockroot key spends have only the 96-byte payload. The proof carrier is
+added after transaction signing and is committed by the block witness root.
+It contributes one weight unit per serialized byte instead of four.
+
+For the 256-spend run:
 
 ```text
-P_j = c_j^-1 * (s*G - R - sum(i != j, c_i*P_i)).
+proof                         252,805 bytes
+magic and carrier version           9 bytes
+CompactSize witness framing          5 bytes
+discounted proof contribution 252,819 WU
+hypothetical base contribution 1,011,276 WU
 ```
 
-The Rust library simulates BIP-459's two-nonce DahLIAS session: every signer
-produces two nonces, the session derives a nonce coefficient, each signer
-produces a partial response, and the responses are summed. The prototype uses
-Flockroot-specific tags and labels. A production implementation still needs a
-fully specified interactive API, nonce lifecycle, and formal proof for the
-label substitution.
-
-### Half aggregation
-
-For half aggregation:
-
-```text
-s*G = sum(z_i * (R_i + e_i*P_i)).
-```
-
-Both `e_i` and the incremental randomizer transcript use `(Q_i, m_i)` rather
-than an initially hidden `P_i`. One omitted key is recovered as:
-
-```text
-P_j = (z_j*e_j)^-1
-      * (s*G - sum(z_i*R_i) - sum(i != j, z_i*e_i*P_i)).
-```
-
-The omitted key is the key of the input carrying the aggregate signature.
-
-### Witness encoding
-
-The prototype reserves suffix `0x04` for full CISA and `0x05` for half CISA.
-These are invalid BIP-341 sighash bytes. Bit `0x80` records output negation.
-Every input has one witness element:
-
-```text
-ordinary:       <signature_64>
-full carrier:   <aggregate_signature_64 || marker>
-full known key: <internal_key_x_32 || marker>
-half carrier:   <R_0 || ... || R_(n-1) || s || marker>
-half known key: <internal_key_x_32 || marker>
-```
-
-For a group of `n` inputs, excluding CompactSize framing:
-
-```text
-full CISA = 33*n + 32 bytes
-half CISA = 65*n bytes
-```
-
-One-input full and half groups are both 65 bytes. They are one byte larger than
-the prototype's ordinary 64-byte mode, but no separate aggregate transaction
-shape is needed.
-
-The 16-spend regtest produced these exact witness element sizes:
-
-```text
-ordinary: [[64]]
-full n=1: [[65]]
-full n=3: [[65], [33], [33]]
-half n=1: [[65]]
-half n=3: [[129], [33], [33]]
-```
-
-Changing an aggregate signature usually recovers a different point rather than
-making the aggregate equation syntactically invalid. The spend is rejected
-when that point fails the Flock-proven output opening. Tests cover this composed
-failure for both full and half aggregation.
+This is prototype transport, not a complete relay or mining interface.
 
 ## Bitcoin Core prototype
 
 Bitcoin Core is in `/home/user/bitcoin/flock`. Witness v2 with a 32-byte
-program is treated as Flockroot wherever Taproot is active in this prototype.
+program is treated as Flockroot wherever Taproot is active in the prototype.
 
-Key-path inputs are collected per transaction. A transaction may use ordinary
-recoverable signatures or one full/half CISA group. Script-path inputs continue
-through normal Taproot commitment and tapscript validation.
+During block connection, Core:
 
-The aggregate Flock proof is carried once in a coinbase output:
+1. Collects every Flockroot key-spend statement.
+2. Verifies the BIP-340 signature under the witness program.
+3. Derives `(x(P), u)` from `(Q, v)` using native libsecp256k1 operations.
+4. Requires exactly one discounted proof carrier when key spends are present.
+5. Calls the Rust verifier once for the complete block.
 
-```text
-OP_RETURN <"FLOCKRT\0" || carrier_version_u8 || proof>
-```
+Missing, changed, duplicate, oversized, and unsupported-version proof carriers
+are rejected. Mutating either the BIP-340 signature or the explicit tweak is
+also rejected.
 
-This is prototype transport only. It pays base weight and is not a proposed
-final block encoding.
+## Regtest workload
 
-Missing, corrupted, duplicate, unsupported-version, oversized, and unnecessary
-proof carriers are rejected. Corrupted full and half CISA carriers are also
-rejected with an otherwise valid block proof.
+The largest run contains:
+
+- 256 Flockroot key spends from 256 distinct SegWit v2 addresses;
+- 256 stateful SHRINCS authorizations;
+- one Flockroot script-path spend;
+- eight ordinary P2TR key-path spends;
+- eight ordinary P2TR script-path spends.
+
+Two disconnected nodes accepted the same block independently. The block was
+then padded with deterministic coinbase `OP_RETURN` outputs to exercise a
+near-limit block.
+
+The distinction matters: the useful workload is 346,770 WU, while the final
+block is 3,937,490 WU. The remaining 3,590,720 WU is filler. A block filled
+entirely with proved key spends was not demonstrated because the 256-spend
+prover already needs 16.2 GiB RSS, and the next circuit-size step is not safe
+on the 30 GiB host.
 
 ## Measurements
 
 All compilation and measurements ran through Nix on `large`, a 16-vCPU AMD
-EPYC Rome machine with 30 GiB RAM. Rust uses `-C target-cpu=native`.
+EPYC Rome machine with 30 GiB RAM. Rust uses `-C target-cpu=native` and the
+Flock `Slim` profile.
 
-### Architecture comparison
-
-| Construction | 16-spend proof | Prove | Peak prover RSS | Core validation |
-|---|---:|---:|---:|---:|
-| secp256k1 inside Flock | 334,557 B | 70.38 s | 18,272,512 KiB | 10.41 s |
-| hash-only Flock + native batch | 257,979 B | 10.34 s | 3,498,868 KiB* | 0.83 s |
-
-`*` The 16-spend RSS was measured immediately before CISA integration. CISA
-does not change the Flock circuit size for a fixed number of authorizations.
-
-### Current mixed blocks
-
-| Flockroot key spends | 16 | 64 |
+| Metric | 64 spends | 256 spends |
 |---|---:|---:|
-| Ordinary recoverable spends | 8 | 32 |
-| Full CISA groups | 1, 3 | 1, 15 |
-| Half CISA groups | 1, 3 | 1, 15 |
-| Stateful / stateless SHRINCS | 15 / 1 | 63 / 1 |
-| SHRINCS SHA-256 compressions | 5,646 | 18,420 |
-| Proof size | 257,979 B | 315,675 B |
-| Prove in functional test | 10.53 s | 45.53 s |
-| Independent timed prove | not rerun | 46.15 s |
-| Peak prover RSS | 3,498,868 KiB* | 12,462,096 KiB |
-| Independent verify | 1.17 s* | 2.62 s |
-| Peak verifier RSS | 649,148 KiB* | 2,154,216 KiB |
-| Core validation, node 0 | 0.845 s | 2.051 s |
-| Core validation, node 1 | 1.268 s | 2.658 s |
-| Near-limit block size | 983,469 B | 990,366 B |
-| Near-limit block weight | 3,927,915 WU | 3,946,929 WU |
+| Distinct Flockroot addresses | 64 | 256 |
+| Explicit key-spend tx weight, excluding proof | 22,016 WU | 88,064 WU |
+| SHRINCS SHA-256 compressions | 17,148 | 69,116 |
+| Complete proof | 224,805 B | 252,805 B |
+| Discounted proof carrier | 224,819 WU | 252,819 WU |
+| Prove | 2.371 s | 11.035 s |
+| Core validation, node 0 | 0.455 s | 1.379 s |
+| Core validation, node 1 | 0.444 s | 1.435 s |
+| Peak RSS, complete functional test | 4,274,480 KiB | 16,937,080 KiB |
+| Workload block weight | 252,714 WU | 346,770 WU |
+| Near-limit block weight | 3,939,614 WU | 3,937,490 WU |
+| Workload share of near-limit block | 6.41% | 8.81% |
 
-The proof grew by 57,696 bytes from 16 to 64 authorizations. Proving time and
-memory remain approximately linear because the native prover materializes the
-combined SHRINCS SHA-256 trace. Proof size and verification remain moderate;
-prover memory is not yet suitable for continuous block-template rebuilding.
+Proof size grows slowly: adding 192 authorizations from 64 to 256 added 28,000
+bytes. Prover time and memory remain approximately linear because the prover
+materializes the combined SHRINCS SHA-256 trace.
 
 ### Proof breakdown
 
-| Component | 16 spends | 64 spends |
+| Component | 64 spends | 256 spends |
 |---|---:|---:|
-| path-order authorizations | 166 B | 646 B |
-| SHRINCS metadata | 589 B | 2,077 B |
-| scalar aggregate | 56 B | 56 B |
-| commitment | 73 B | 73 B |
-| Boolean proof | 4,345 B | 4,409 B |
-| element proof | 1,137 B | 1,201 B |
-| wiring proof | 19,656 B | 21,304 B |
-| u64 multiplication GKR | 76,808 B | 87,048 B |
-| fixed lookup GKR | 136 B | 136 B |
-| PCS opening | 155,008 B | 198,720 B |
-| total | 257,979 B | 315,675 B |
+| Public path-order data | 646 B | 2,566 B |
+| SHRINCS metadata | 1,992 B | 7,944 B |
+| Commitment | 65 B | 65 B |
+| Zerocheck | 2,920 B | 2,984 B |
+| Lincheck | 1,360 B | 1,360 B |
+| Wiring | 792 B | 856 B |
+| PCS opening | 217,024 B | 237,024 B |
+| Complete proof | 224,805 B | 252,805 B |
+
+There is no EC gadget, exact-multiplication GKR, scalar aggregate, or public
+array of hidden tweaks in these proofs. The 32-byte explicit tweak is carried
+once per key-spend witness instead.
 
 ## Regtest artifacts
 
 Artifacts remain on `large`:
 
 ```text
-/tmp/flockroot-cisa-final-artifacts
-/tmp/flockroot-cisa-64-artifacts
+/home/user/flockroot-explicit-64
+/home/user/flockroot-explicit-256
 ```
 
-Each directory contains deterministic test keys, the SHRINCS secret and public
-keys, funding and spending transactions, proof input, serialized proof, full
-block, and metrics. The keys are test-only.
+Each directory contains:
 
-Important 16-spend identifiers:
+- all test keys, addresses, TapTweaks, and signed tweaks;
+- the funding transaction;
+- every spending transaction;
+- SHRINCS proof inputs;
+- the serialized Flock proof;
+- the full accepted block;
+- the exact two-element proof-carrier witness;
+- measured timings and sizes.
+
+The keys are deterministic and test-only.
+
+Important 256-spend identifiers:
 
 ```text
-address:      bcrt1zu083l0vpwm5tk0r8d0qd58q7c4mv8epad9qtzdhpw83tz6xvss3qy9rrmp
-funding txid: 7684b8d0e9400f273e6e771f3783bebb03bca8dcbe24af86445a0b15499c6d30
-block hash:   26d58c45deb921924394f4998009c92ae5b9d7074aee32d670c6c1267df6b1a2
-proof SHA256: 3705338bbb1b23153796499d343ef753221d8cdab19191dcf55a20d01e73514c
-```
-
-Important 64-spend identifiers:
-
-```text
-address:      bcrt1z3nhpa4ur47qn5le42zn8rdsyxg8wj42qzryspg5zjr8uza3ymycsqxe4ns
-funding txid: 354a323609d12b24bcc094272409d8a892569fc88fd10895394473d9db150054
-block hash:   67eb05c28b14cc8839d574f7114925ce1e6fab849822e37639e9e25faae86031
-proof SHA256: de9906bd9c38051016c97098aea2e86df05e8a4d1db35a35f4048a9faaf98650
+first address: bcrt1zelkxed7am5yxqvm2ldtvjl0cr4qn52hz2fhvrfwzgpyjdmwq4p4qxwr3yw
+funding txid:  cd8a431ae1b1344c58c541d23c2481470aace79e98b52c374b9988d0fa39f9a9
+block hash:    15930b93785d96e7750be47ffb9d99230026f7f4abb708f8089602fe61f156e7
+proof SHA256:  69ac383cbc284435552d15cface9479b060021de3c86403b1cf06796b4db329b
 ```
 
 ## Main commits
-
-`/home/user/flock-secp`:
-
-| Commit | Change |
-|---|---|
-| `81208ed` | Batch private TapTweak scalars with the SHA bridge |
-| `72b2b44` | Bound union-find depth in large wiring graphs |
-| `f86694e` | Add the SHA-256 byte bridge |
 
 `/home/user/shrincs-bip/flock`:
 
 | Commit | Change |
 |---|---|
-| `adca031` | Add shifted-nonce recoverable Schnorr |
-| `e634b95` | Move EC recovery outside Flock |
-| `6b28544` | Replace per-spend tweaks with one scalar aggregate |
-| `e59f89f` | Add full and half CISA recovery equations |
-| `efbcf03` | Feed aggregate-recovered keys into the block proof |
-| `17ed05f` | Simulate the two-nonce full signing protocol |
+| `41df429` | Preserve the two previous Flockroot constructions |
+| `3cb0230` | Publish and verify explicit signed TapTweaks |
 
 `/home/user/bitcoin/flock`:
 
 | Commit | Change |
 |---|---|
-| `403d5077fe` | Validate hash-only Flockroot key spends |
-| `4ad557407a` | Add mixed normal/Flockroot block workloads |
-| `890fd529dd` | Validate full and half CISA groups |
+| `2f9112fc8b` | Validate explicit tweaks and discounted proof carriers |
 
 ## Validation performed
 
-- All non-ignored Rust release tests pass remotely.
-- `nix build .` builds the CLI, static library, header, and tests.
-- Ordinary recovery covers both output parities and rejects changed openings.
-- Full and half aggregation recover every omitted position in five-input unit
-  tests.
-- One-input full and half payloads are both 65 bytes.
-- Arbitrary-depth PQ paths change the output commitment and verify in Flock.
-- Stateful and stateless SHRINCS traces match the Python implementation.
+- `nix build . --override-input flock-secp path:/home/user/flock-secp` passes
+  all non-ignored Rust release tests and packages the CLI/static library.
+- Rust tests cover both x-only normalization parities and explicit-tweak
+  recovery.
 - Missing, changed, and duplicate proof carriers are rejected.
-- Changed full and half aggregate carriers are rejected by the composed EC and
-  Flock opening validation.
-- The 16- and 64-spend near-limit blocks are independently accepted by two
+- Changed BIP-340 signatures and changed signed tweaks are rejected.
+- Variable-depth hidden PQ paths are proved.
+- A normal Flockroot script spend still follows the Taproot control-block path.
+- Ordinary P2TR key and script spends remain valid in the same block.
+- The 64- and 256-spend near-limit blocks are accepted independently by two
   disconnected nodes.
 
 ## Limitations
 
-- The 64-authorization prover needs about 11.9 GiB RSS. The combined SHA trace
-  must become streaming, incremental, or separately committed before this is a
-  practical miner implementation.
-- Full CISA uses an adapted BIP-459 signing simulation, not a production
-  multi-wallet protocol or PSBT flow.
-- Replacing public keys with output labels in full/half aggregation requires a
-  formal security proof.
-- The deterministic coefficient batch for Taproot openings needs a formal
-  reduction, including adversarially chosen statement sets.
-- CISA loses ordinary batch verification across independent aggregate groups.
-- Verifier topology is rebuilt for every block and is not cached.
+- The useful 256-spend workload fills only 8.81% of block weight. The accepted
+  near-limit block uses filler for the remainder.
+- The 256-authorization test peaks at 16.2 GiB RSS. Continuous block-template
+  rebuilding and a genuinely spend-filled block need a streaming, incremental,
+  or partitioned prover.
 - The proof uses Rust `bincode`, not a stable consensus encoding.
-- The coinbase OP_RETURN carrier is not a final Flock section and pays base
-  weight.
-- Witness v2 is activated wherever Taproot is active in this prototype. There
-  is no deployment mechanism.
-- Mempool, relay, fee estimation, mining-template updates, wallet support, and
-  incremental proving are absent. Tests construct blocks directly.
+- The proof carrier is a prototype witness convention. Mempool, relay,
+  transaction mutation by miners, fee estimation, and template updates are not
+  implemented.
+- CISA is intentionally absent from this version.
+- Witness v2 is active wherever Taproot is active; there is no deployment
+  mechanism.
 - Public path-order bytes and SHRINCS metadata still grow linearly.
-- The `Slim` Flock profile and the Flock modifications need security review.
+- The `Slim` Flock profile and local Flock modifications need security review.
 - SHRINCS internal hashes remain 16 bytes for this feasibility experiment.
 
 ## Reproduction
 
-Rust builds and tests only on the remote build machine:
+Build the Rust package on the remote host:
 
 ```sh
 cd /tmp/codex-flockroot/shrincs
-NIX_CONFIG="experimental-features = nix-command flakes" \
-  nix build . --override-input flock-secp path:/home/user/flock-secp
+nix --extra-experimental-features "nix-command flakes" build . \
+  --override-input flock-secp path:/home/user/flock-secp \
+  -o /tmp/codex-flockroot/flockroot-explicit-result
 ```
 
-The Core functional test is:
+The Core functional workload is:
 
 ```text
 /home/user/bitcoin/flock/test/functional/feature_flockroot.py
 ```
 
-Use `--flockroot-spends=16` or `64`; the CLI and SHRINCS Python paths are
-required test arguments.
+Pass `--flockroot-spends=64` or `256`, together with the CLI, SHRINCS Python
+directory, Core test configuration, and artifact directory arguments.
