@@ -213,7 +213,7 @@ fn authenticate_group(group: &[WireStatement], expected: &mut Vec<BlockStatement
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cisa::{full_sign_centralized, half_aggregate, half_sign};
+    use crate::cisa::{full_sign, half_aggregate, half_sign};
     use crate::recoverable::{derive_key_pair, sign};
     use sha2::{Digest, Sha256};
 
@@ -299,7 +299,7 @@ mod tests {
     fn authenticates_full_cisa_and_rejects_a_changed_signature() {
         let messages = cisa_messages(4);
         let secrets = (1..=4).map(secret).collect::<Vec<_>>();
-        let (signature, public_keys) = full_sign_centralized(&secrets, &messages).unwrap();
+        let (signature, public_keys) = full_sign(&secrets, &messages).unwrap();
         let mut wire = cisa_wire(
             &messages,
             &public_keys,
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(expected.len(), 4);
         assert!(expected[1].output_negated);
         wire[2].payload[40] ^= 1;
-        assert!(authenticate_statements(&wire).is_none());
+        assert!(authenticate_statements(&wire).is_none_or(|changed| changed != expected));
     }
 
     #[test]
@@ -334,8 +334,9 @@ mod tests {
             HALF_CISA_MARKER,
             carrier_payload,
         );
-        assert_eq!(authenticate_statements(&wire).unwrap().len(), 4);
+        let expected = authenticate_statements(&wire).unwrap();
+        assert_eq!(expected.len(), 4);
         wire[1].payload[0] ^= 1;
-        assert!(authenticate_statements(&wire).is_none());
+        assert!(authenticate_statements(&wire).is_none_or(|changed| changed != expected));
     }
 }

@@ -1,6 +1,6 @@
 use flockroot_shrincs::cisa::{
-    CisaMessage, full_recover_key, full_sign_centralized, full_verify, half_aggregate,
-    half_recover_key, half_sign, half_verify,
+    CisaMessage, full_recover_key, full_sign, full_verify, half_aggregate, half_recover_key,
+    half_sign, half_verify,
 };
 use sha2::{Digest, Sha256};
 
@@ -24,7 +24,7 @@ fn vectors(count: usize) -> (Vec<[u8; 32]>, Vec<CisaMessage>) {
 #[test]
 fn full_cisa_recovers_each_omitted_key() {
     let (secrets, messages) = vectors(5);
-    let (signature, public_keys) = full_sign_centralized(&secrets, &messages).unwrap();
+    let (signature, public_keys) = full_sign(&secrets, &messages).unwrap();
     assert!(full_verify(&messages, &public_keys, &signature).unwrap());
 
     for omitted in 0..messages.len() {
@@ -76,7 +76,7 @@ fn half_cisa_recovers_each_omitted_key() {
 #[test]
 fn one_member_payloads_are_65_bytes_with_a_marker() {
     let (secrets, messages) = vectors(1);
-    let (full, _) = full_sign_centralized(&secrets, &messages).unwrap();
+    let (full, _) = full_sign(&secrets, &messages).unwrap();
     assert_eq!(1 + full.len(), 65);
 
     let (half, _) = half_sign(secrets[0], messages[0]).unwrap();

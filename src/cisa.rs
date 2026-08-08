@@ -9,6 +9,7 @@ const CURVE_ORDER: [u8; 32] = [
 ];
 
 const FULL_NONCE_TAG: &str = "Flockroot/FullAgg/nonce";
+const FULL_NONCE_COEFFICIENT_TAG: &str = "Flockroot/FullAgg/noncecoef";
 const FULL_SIG_TAG: &str = "Flockroot/FullAgg/sig";
 const HALF_NONCE_TAG: &str = "Flockroot/HalfAgg/nonce";
 const HALF_CHALLENGE_TAG: &str = "Flockroot/HalfAgg/challenge";
@@ -26,7 +27,7 @@ pub struct HalfAggregateSignature {
     pub response: [u8; 32],
 }
 
-pub fn full_sign_centralized(
+pub fn full_sign(
     secret_keys: &[[u8; 32]],
     messages: &[CisaMessage],
 ) -> Result<([u8; 64], Vec<PublicKey>)> {
@@ -51,29 +52,96 @@ pub fn full_sign_centralized(
         public_keys.push(point);
     }
 
-    let mut nonce_input = Vec::with_capacity(32 * secret_keys.len() + 64 * messages.len());
-    for secret in secret_keys {
-        nonce_input.extend_from_slice(secret);
+    let mut secret_nonces = Vec::with_capacity(messages.len());
+    let mut public_nonces = Vec::with_capacity(messages.len());
+    for (index, ((secret, public_key), message)) in normalized
+        .iter()
+        .zip(&public_keys)
+        .zip(messages)
+        .enumerate()
+    {
+        let mut input = Vec::with_capacity(32 + 33 + 64 + 5);
+        input.extend_from_slice(&scalar_bytes(secret));
+        input.extend_from_slice(&public_key.serialize());
+        input.extend_from_slice(&message.label);
+        input.extend_from_slice(&message.message);
+        input.extend_from_slice(&(index as u32).to_be_bytes());
+        let mut first_input = input.clone();
+        first_input.push(0);
+        let mut second_input = input;
+        second_input.push(1);
+        let first = reduce_hash(tagged_hash(FULL_NONCE_TAG, &first_input));
+        let second = reduce_hash(tagged_hash(FULL_NONCE_TAG, &second_input));
+        ensure!(first != BigUint::from(0u8), "zero first full-CISA nonce");
+        ensure!(second != BigUint::from(0u8), "zero second full-CISA nonce");
+        let first_public = PublicKey::from_secret_key(&secp, &secret_from_big(&first)?);
+        let second_public = PublicKey::from_secret_key(&secp, &secret_from_big(&second)?);
+        secret_nonces.push((first, second));
+        public_nonces.push((first_public, second_public));
     }
-    append_messages(&mut nonce_input, messages);
-    let mut nonce = reduce_hash(tagged_hash(FULL_NONCE_TAG, &nonce_input));
-    ensure!(nonce != BigUint::from(0u8), "zero full-CISA nonce");
-    let mut nonce_secret = secret_from_big(&nonce)?;
-    let mut public_nonce = PublicKey::from_secret_key(&secp, &nonce_secret);
-    if public_nonce.x_only_public_key().1 == Parity::Odd {
-        nonce = curve_order() - nonce;
-        nonce_secret = nonce_secret.negate();
-        public_nonce = public_nonce.negate(&secp);
+    for left in 0..public_nonces.len() {
+        ensure!(
+            (left + 1..public_nonces.len())
+                .all(|right| public_nonces[left].1 != public_nonces[right].1),
+            "duplicate second full-CISA public nonce"
+        );
     }
+
+    let aggregate_first = combine_nonzero(
+        &public_nonces
+            .iter()
+            .map(|nonces| nonces.0)
+            .collect::<Vec<_>>(),
+    )
+    .context("first full-CISA aggregate nonce is infinity")?;
+    let aggregate_second = combine_nonzero(
+        &public_nonces
+            .iter()
+            .map(|nonces| nonces.1)
+            .collect::<Vec<_>>(),
+    )
+    .context("second full-CISA aggregate nonce is infinity")?;
+    let mut nonce_coefficient_input = Vec::with_capacity(66 + 97 * messages.len());
+    nonce_coefficient_input.extend_from_slice(&aggregate_first.serialize());
+    nonce_coefficient_input.extend_from_slice(&aggregate_second.serialize());
+    for (message, public_nonce) in messages.iter().zip(&public_nonces) {
+        nonce_coefficient_input.extend_from_slice(&message.label);
+        nonce_coefficient_input.extend_from_slice(&message.message);
+        nonce_coefficient_input.extend_from_slice(&public_nonce.1.serialize());
+    }
+    let nonce_coefficient = reduce_hash(tagged_hash(
+        FULL_NONCE_COEFFICIENT_TAG,
+        &nonce_coefficient_input,
+    ));
+    let aggregate_second_scaled = point_mul(&aggregate_second, &nonce_coefficient)
+        .context("scaled second full-CISA aggregate nonce is infinity")?;
+    let raw_public_nonce = combine_nonzero(&[aggregate_first, aggregate_second_scaled])
+        .context("effective full-CISA aggregate nonce is infinity")?;
+    let nonce_negated = raw_public_nonce.x_only_public_key().1 == Parity::Odd;
+    let public_nonce = if nonce_negated {
+        raw_public_nonce.negate(&secp)
+    } else {
+        raw_public_nonce
+    };
     let public_nonce_x = public_nonce.x_only_public_key().0.serialize();
     let coefficients = full_coefficients(messages, &public_nonce_x);
     let n = curve_order();
     let response = normalized
         .iter()
+        .zip(&secret_nonces)
         .zip(&coefficients)
-        .fold(nonce, |sum, (secret, coefficient)| {
-            (sum + secret * coefficient) % &n
-        });
+        .fold(
+            BigUint::from(0u8),
+            |sum, ((secret, nonces), coefficient)| {
+                let effective_nonce = (&nonces.0 + &nonce_coefficient * &nonces.1) % &n;
+                let effective_nonce = if nonce_negated && effective_nonce != BigUint::from(0u8) {
+                    &n - effective_nonce
+                } else {
+                    effective_nonce
+                };
+                (sum + effective_nonce + secret * coefficient) % &n
+            },
+        );
 
     let mut signature = [0u8; 64];
     signature[..32].copy_from_slice(&public_nonce_x);
@@ -82,7 +150,6 @@ pub fn full_sign_centralized(
         full_verify(messages, &public_keys, &signature)?,
         "full-CISA signing self-check failed"
     );
-    let _ = nonce_secret;
     Ok((signature, public_keys))
 }
 
