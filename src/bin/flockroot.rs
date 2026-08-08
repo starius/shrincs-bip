@@ -171,8 +171,7 @@ fn main() -> Result<()> {
                     Ok(BlockStatement {
                         output_key: authorization.output_key,
                         message: authorization.message,
-                        internal_key: authorization.internal_key,
-                        output_negated: opening.output_parity == secp256k1::Parity::Odd,
+                        signed_tweak: opening.signed_tweak,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -183,21 +182,21 @@ fn main() -> Result<()> {
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
-            let pcs = &proof.proof.pcs_open;
+            let pcs = &proof.shrincs_proof.pcs_open;
             let lig = &pcs.ligerito;
             println!("block_total={}", bytes.len());
             println!("authorizations={}", encoded_size(&proof.authorizations)?);
-            println!("metadata={}", encoded_size(&proof.metadata)?);
-            println!("scalar_sum={}", encoded_size(&proof.scalar_sum)?);
-            println!("commitment={}", encoded_size(&proof.commitment)?);
-            println!("boolean={}", encoded_size(&proof.proof.boolean)?);
-            println!("element={}", encoded_size(&proof.proof.element)?);
-            println!("wiring={}", encoded_size(&proof.proof.wiring)?);
-            println!("u64_mul_gkr={}", encoded_size(&proof.proof.u64_mul_gkr)?);
+            println!("metadata={}", encoded_size(&proof.shrincs_proof.metadata)?);
             println!(
-                "fixed_lookup_gkr={}",
-                encoded_size(&proof.proof.fixed_lookup_gkr)?
+                "commitment={}",
+                encoded_size(&proof.shrincs_proof.commitment)?
             );
+            println!(
+                "zerocheck={}",
+                encoded_size(&proof.shrincs_proof.zerocheck)?
+            );
+            println!("lincheck={}", encoded_size(&proof.shrincs_proof.lincheck)?);
+            println!("wiring={}", encoded_size(&proof.shrincs_proof.wiring)?);
             println!("pcs_open={}", encoded_size(pcs)?);
             println!("ring_switches={}", encoded_size(&pcs.ring_switches)?);
             println!("ligerito={}", encoded_size(lig)?);
@@ -218,12 +217,15 @@ fn main() -> Result<()> {
                 "ligerito_sumcheck={}",
                 encoded_size(&lig.sumcheck_transcript)?
             );
-            println!("compression_count={}", proof.compression_count);
+            println!(
+                "compression_count={}",
+                proof.shrincs_proof.compression_count
+            );
             println!("statements={}", proof.authorizations.len());
-            println!("circuit_m={}", proof.commitment.params.m);
+            println!("circuit_m={}", proof.shrincs_proof.commitment.params.m);
             println!(
                 "circuit_bits={}",
-                1u64.checked_shl(proof.commitment.params.m as u32)
+                1u64.checked_shl(proof.shrincs_proof.commitment.params.m as u32)
                     .unwrap_or(0)
             );
         }

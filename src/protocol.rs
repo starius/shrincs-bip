@@ -1,31 +1,18 @@
-use crate::recoverable::{RecoverablePublicOpening, derive_public_opening};
-use crate::shrincs::{
-    STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
+use crate::proof::{
+    BatchProof, CommittedKeyPublicStatement, CommittedKeyStatement,
+    prove_committed_key_batch_with_profile, verify_committed_key_batch_with_profile,
 };
-use crate::trace::{
-    BridgePosition, BridgeRegion, CommittedTaprootOpening, TraceResult, WiringConstraint,
-    build_stateful_committed_trace, build_stateless_committed_trace,
+use crate::recoverable::{
+    RecoverablePublicOpening, derive_public_opening, raw_opening_from_signed,
+    recover_public_opening,
 };
+use crate::shrincs::{ShrincsPublicKey, StatefulSignature};
 use anyhow::{Context, Result, ensure};
-use flock_core::challenger::{Challenger, FsChallenger};
-use flock_core::pcs::Commitment;
 use flock_core::pcs::ligerito::LigeritoProfile;
-use flock_core::proof::R1csProofCircuitSecpGkrLigerito;
-use flock_prover::native_secp::{
-    scalar_batch_with_sha_bridge_circuit, scalar_batch_with_sha_bridge_verifier,
-};
-use flock_prover::sha2_bridge;
-use num_bigint::BigUint;
-use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PQ_LEAF_VERSION: u8 = 0;
-const BLOCK_PROOF_DOMAIN: &[u8] = b"flockroot-scalar-batch-v1";
-const CURVE_ORDER: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
-];
 pub const BLOCK_PROOF_PROFILE: LigeritoProfile = LigeritoProfile::Slim;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,19 +38,14 @@ pub struct PublicAuthorization {
 pub struct BlockStatement {
     pub output_key: [u8; 32],
     pub message: [u8; 32],
-    pub internal_key: [u8; 32],
-    pub output_negated: bool,
+    pub signed_tweak: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlockrootBlockProof {
     pub version: u8,
     pub authorizations: Vec<PublicAuthorization>,
-    pub metadata: Vec<SignatureMetadata>,
-    pub compression_count: u32,
-    pub scalar_sum: [u64; 7],
-    pub commitment: Commitment,
-    pub proof: R1csProofCircuitSecpGkrLigerito,
+    pub shrincs_proof: BatchProof,
 }
 
 pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlockProof> {
@@ -83,9 +65,7 @@ pub fn prove_block_with_profile(
         "too many Flockroot authorizations"
     );
     let mut public = Vec::with_capacity(authorizations.len());
-    let mut expected = Vec::with_capacity(authorizations.len());
-    let mut traces = Vec::with_capacity(authorizations.len());
-    let mut negated = Vec::with_capacity(authorizations.len());
+    let mut statements = Vec::with_capacity(authorizations.len());
     for authorization in authorizations {
         let (tree_root, tap_path_order) =
             taproot_tree_root(&pq_leaf(&authorization.public_key), &authorization.tap_path);
@@ -98,54 +78,21 @@ pub fn prove_block_with_profile(
         public.push(PublicAuthorization {
             tap_path_order: tap_path_order.clone(),
         });
-        negated.push(opening.output_parity == Parity::Odd);
-        expected.push(BlockStatement {
-            output_key: authorization.output_key,
-            message: authorization.message,
+        statements.push(CommittedKeyStatement {
+            public_key: authorization.public_key.clone(),
             internal_key: authorization.internal_key,
-            output_negated: opening.output_parity == Parity::Odd,
+            tap_tweak,
+            tap_path: authorization.tap_path.clone(),
+            tap_path_order,
+            message: authorization.message.to_vec(),
+            signature: authorization.signature.clone(),
         });
-        traces.push(build_committed_trace(
-            &authorization.public_key,
-            CommittedTaprootOpening {
-                internal_key: &authorization.internal_key,
-                tap_tweak: &tap_tweak,
-                tap_path: &authorization.tap_path,
-                tap_path_order: &tap_path_order,
-                bind_tap_tweak: false,
-            },
-            &authorization.message,
-            Some(&authorization.signature),
-            None,
-        )?);
     }
-    let coefficients = batch_coefficients(&expected);
-    let (compressions, constraints, metadata, tweak_positions) = combine_traces(&traces)?;
-    let compression_count = compressions
-        .len()
-        .try_into()
-        .context("too many SHA-256 compressions")?;
-    let bridge = bridge_batch(compressions, constraints);
-    let binding =
-        scalar_batch_with_sha_bridge_circuit(&bridge, &tweak_positions, &coefficients, &negated);
-    let mut challenger = FsChallenger::new(BLOCK_PROOF_DOMAIN);
-    bind_block_statement(
-        &mut challenger,
-        &expected,
-        &public,
-        &metadata,
-        compression_count,
-        &binding.aggregate,
-    );
-    let (proof, commitment) = binding.circuit.prove_with_profile(profile, &mut challenger);
+    let shrincs_proof = prove_committed_key_batch_with_profile(&statements, profile)?;
     Ok(FlockrootBlockProof {
-        version: 6,
+        version: 7,
         authorizations: public,
-        metadata,
-        compression_count,
-        scalar_sum: binding.aggregate,
-        commitment,
-        proof,
+        shrincs_proof,
     })
 }
 
@@ -158,7 +105,7 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 6, "unsupported Flockroot proof version");
+    ensure!(proof.version == 7, "unsupported Flockroot proof version");
     ensure!(
         expected.len() == proof.authorizations.len(),
         "Flockroot statement count mismatch"
@@ -168,303 +115,24 @@ pub fn verify_block_with_profile(
         expected.len() <= u16::MAX as usize,
         "too many Flockroot statements"
     );
-    let coefficients = batch_coefficients(expected);
-    let mut traces = Vec::with_capacity(expected.len());
-    let hidden_key = ShrincsPublicKey {
-        pk_seed: [0; 16],
-        sl_root: [0; 16],
-        sf_root: [0; 16],
-    };
+
+    let mut statements = Vec::with_capacity(expected.len());
     for (statement, authorization) in expected.iter().zip(&proof.authorizations) {
         ensure!(
             authorization.tap_path_order.iter().all(|order| *order <= 1),
             "invalid Taproot path order bit"
         );
-        let tap_path = vec![[0; 32]; authorization.tap_path_order.len()];
-        let metadata = proof
-            .metadata
-            .get(traces.len())
-            .context("missing Flockroot signature metadata")?;
-        traces.push(build_committed_trace(
-            &hidden_key,
-            CommittedTaprootOpening {
-                internal_key: &statement.internal_key,
-                tap_tweak: &[0; 32],
-                tap_path: &tap_path,
-                tap_path_order: &authorization.tap_path_order,
-                bind_tap_tweak: false,
-            },
-            &statement.message,
-            None,
-            Some(metadata),
-        )?);
-    }
-    ensure!(
-        proof.metadata.len() == expected.len(),
-        "Flockroot metadata count mismatch"
-    );
-    verify_batched_output_relation(expected, &coefficients, &proof.scalar_sum)?;
-    let negated = expected
-        .iter()
-        .map(|statement| statement.output_negated)
-        .collect::<Vec<_>>();
-    let (compressions, constraints, metadata, tweak_positions) = combine_traces(&traces)?;
-    ensure!(metadata == proof.metadata, "Flockroot metadata mismatch");
-    ensure!(
-        compressions.len() == proof.compression_count as usize,
-        "Flockroot compression count mismatch"
-    );
-    let bridge = bridge_batch(compressions, constraints);
-    let verifier = scalar_batch_with_sha_bridge_verifier(
-        &bridge,
-        &tweak_positions,
-        &coefficients,
-        &negated,
-        &proof.scalar_sum,
-    );
-    let mut challenger = FsChallenger::new(BLOCK_PROOF_DOMAIN);
-    bind_block_statement(
-        &mut challenger,
-        expected,
-        &proof.authorizations,
-        &proof.metadata,
-        proof.compression_count,
-        &proof.scalar_sum,
-    );
-    verifier
-        .verify_with_profile(profile, &proof.commitment, &proof.proof, &mut challenger)
-        .map_err(|error| anyhow::anyhow!("verify Flockroot scalar batch proof: {error:?}"))
-}
-
-fn build_committed_trace(
-    public_key: &ShrincsPublicKey,
-    opening: CommittedTaprootOpening<'_>,
-    message: &[u8],
-    signature: Option<&StatefulSignature>,
-    expected_metadata: Option<&SignatureMetadata>,
-) -> Result<TraceResult> {
-    let stateless = signature
-        .map(|signature| signature.bytes.len() == STATELESS_SIGNATURE_SIZE)
-        .unwrap_or_else(|| matches!(expected_metadata, Some(SignatureMetadata::Stateless(_))));
-    match (stateless, expected_metadata) {
-        (true, Some(SignatureMetadata::Stateless(metadata))) => {
-            build_stateless_committed_trace(public_key, opening, message, signature, Some(metadata))
-        }
-        (true, None) => {
-            build_stateless_committed_trace(public_key, opening, message, signature, None)
-        }
-        (false, Some(SignatureMetadata::Stateful(metadata))) => {
-            build_stateful_committed_trace(public_key, opening, message, signature, Some(metadata))
-        }
-        (false, None) => {
-            build_stateful_committed_trace(public_key, opening, message, signature, None)
-        }
-        _ => unreachable!("signature size and metadata variant must agree"),
-    }
-    .context("build committed SHRINCS trace")
-}
-
-fn combine_traces(
-    traces: &[TraceResult],
-) -> Result<(
-    Vec<crate::trace::Compression>,
-    Vec<WiringConstraint>,
-    Vec<SignatureMetadata>,
-    Vec<[sha2_bridge::Position; 32]>,
-)> {
-    let mut compressions = Vec::new();
-    let mut constraints = Vec::new();
-    let mut metadata = Vec::with_capacity(traces.len());
-    let mut tweak_positions = Vec::with_capacity(traces.len());
-    for trace in traces {
-        let offset: u32 = compressions
-            .len()
-            .try_into()
-            .context("compression offset overflow")?;
-        compressions.extend_from_slice(&trace.compressions);
-        constraints.extend(
-            trace
-                .constraints
-                .iter()
-                .cloned()
-                .map(|constraint| offset_constraint(constraint, offset)),
-        );
-        metadata.push(trace.metadata.clone());
-        let positions = trace
-            .tap_tweak_positions
-            .context("committed trace has no TapTweak output")?;
-        tweak_positions.push(positions.map(|position| bridge_position(position, offset)));
-    }
-    Ok((compressions, constraints, metadata, tweak_positions))
-}
-
-fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstraint {
-    let shift = |mut position: BridgePosition| {
-        position.compression += offset;
-        position
-    };
-    match constraint {
-        WiringConstraint::Equal(lhs, rhs) => WiringConstraint::Equal(shift(lhs), shift(rhs)),
-        WiringConstraint::Constant(position, value) => {
-            WiringConstraint::Constant(shift(position), value)
-        }
-    }
-}
-
-fn bridge_position(position: BridgePosition, offset: u32) -> sha2_bridge::Position {
-    sha2_bridge::Position {
-        compression: (position.compression + offset) as usize,
-        region: match position.region {
-            BridgeRegion::Message => sha2_bridge::Region::Message,
-            BridgeRegion::HashInput => sha2_bridge::Region::HashInput,
-            BridgeRegion::HashOutput => sha2_bridge::Region::HashOutput,
-        },
-        byte: usize::from(position.byte),
-    }
-}
-
-fn bridge_batch(
-    compressions: Vec<crate::trace::Compression>,
-    constraints: Vec<WiringConstraint>,
-) -> sha2_bridge::Batch {
-    sha2_bridge::Batch {
-        compressions,
-        constraints: constraints
-            .into_iter()
-            .map(|constraint| match constraint {
-                WiringConstraint::Equal(lhs, rhs) => {
-                    sha2_bridge::Constraint::Equal(bridge_position(lhs, 0), bridge_position(rhs, 0))
-                }
-                WiringConstraint::Constant(position, value) => {
-                    sha2_bridge::Constraint::Constant(bridge_position(position, 0), value)
-                }
-            })
-            .collect(),
-    }
-}
-
-fn batch_coefficients(expected: &[BlockStatement]) -> Vec<[u64; 2]> {
-    let mut seed_input = Vec::with_capacity(8 + expected.len() * 97);
-    seed_input.extend_from_slice(&(expected.len() as u64).to_le_bytes());
-    for statement in expected {
-        seed_input.extend_from_slice(&statement.output_key);
-        seed_input.extend_from_slice(&statement.message);
-        seed_input.extend_from_slice(&statement.internal_key);
-        seed_input.push(u8::from(statement.output_negated));
-    }
-    let seed = tagged_hash("Flockroot/batch-seed-v1", &seed_input);
-    expected
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            let mut input = [0u8; 40];
-            input[..32].copy_from_slice(&seed);
-            input[32..].copy_from_slice(&(index as u64).to_le_bytes());
-            let digest = tagged_hash("Flockroot/batch-coefficient-v1", &input);
-            let mut coefficient = [
-                u64::from_le_bytes(digest[..8].try_into().unwrap()),
-                u64::from_le_bytes(digest[8..16].try_into().unwrap()),
-            ];
-            if coefficient == [0, 0] {
-                coefficient[0] = 1;
-            }
-            coefficient
-        })
-        .collect()
-}
-
-fn verify_batched_output_relation(
-    expected: &[BlockStatement],
-    coefficients: &[[u64; 2]],
-    scalar_sum: &[u64; 7],
-) -> Result<()> {
-    let secp = Secp256k1::verification_only();
-    let mut terms = Vec::with_capacity(expected.len() * 2 + 1);
-    for (statement, coefficient) in expected.iter().zip(coefficients) {
-        let mut alpha_bytes = [0u8; 32];
-        alpha_bytes[16..24].copy_from_slice(&coefficient[1].to_be_bytes());
-        alpha_bytes[24..].copy_from_slice(&coefficient[0].to_be_bytes());
-        let alpha = Scalar::from_be_bytes(alpha_bytes).expect("128-bit coefficient is a scalar");
-        let output = PublicKey::from_x_only_public_key(
-            XOnlyPublicKey::from_byte_array(statement.output_key).context("invalid output key")?,
-            Parity::Even,
-        );
-        terms.push(
-            output
-                .mul_tweak(&secp, &alpha)
-                .context("invalid output coefficient")?,
-        );
-        let internal = PublicKey::from_x_only_public_key(
-            XOnlyPublicKey::from_byte_array(statement.internal_key)
-                .context("invalid internal key")?,
-            Parity::Even,
-        );
-        let effective_internal = if statement.output_negated {
-            internal.negate(&secp)
-        } else {
-            internal
-        };
-        terms.push(
-            effective_internal
-                .mul_tweak(&secp, &alpha)
-                .context("invalid internal-key coefficient")?
-                .negate(&secp),
-        );
-    }
-    let sum = scalar_sum
-        .iter()
-        .rev()
-        .fold(BigUint::from(0u8), |sum, limb| {
-            (sum << 64) + BigUint::from(*limb)
+        let opening = recover_public_opening(statement.output_key, statement.signed_tweak)?;
+        let (internal_key, tap_tweak) =
+            raw_opening_from_signed(&opening.effective_internal_key, statement.signed_tweak);
+        statements.push(CommittedKeyPublicStatement {
+            internal_key,
+            tap_tweak,
+            tap_path_order: authorization.tap_path_order.clone(),
+            message: statement.message.to_vec(),
         });
-    let reduced = sum % BigUint::from_bytes_be(&CURVE_ORDER);
-    if reduced != BigUint::from(0u8) {
-        let mut bytes = [0u8; 32];
-        let encoded = reduced.to_bytes_be();
-        bytes[32 - encoded.len()..].copy_from_slice(&encoded);
-        let scalar = Scalar::from_be_bytes(bytes).expect("reduced aggregate is a scalar");
-        let mut one = [0u8; 32];
-        one[31] = 1;
-        let generator = PublicKey::from_secret_key(
-            &Secp256k1::signing_only(),
-            &SecretKey::from_byte_array(one).unwrap(),
-        );
-        terms.push(generator.mul_tweak(&secp, &scalar).unwrap().negate(&secp));
     }
-    let references = terms.iter().collect::<Vec<_>>();
-    ensure!(
-        PublicKey::combine_keys(&references).is_err(),
-        "batched Taproot opening relation failed"
-    );
-    Ok(())
-}
-
-fn bind_block_statement(
-    challenger: &mut impl Challenger,
-    expected: &[BlockStatement],
-    authorizations: &[PublicAuthorization],
-    metadata: &[SignatureMetadata],
-    compression_count: u32,
-    scalar_sum: &[u64; 7],
-) {
-    challenger.observe_label(b"flockroot-scalar-batch-statement-v1");
-    challenger.observe_bytes(&(expected.len() as u64).to_le_bytes());
-    challenger.observe_bytes(&compression_count.to_le_bytes());
-    for limb in scalar_sum {
-        challenger.observe_bytes(&limb.to_le_bytes());
-    }
-    for ((statement, authorization), metadata) in expected.iter().zip(authorizations).zip(metadata)
-    {
-        challenger.observe_bytes(&statement.output_key);
-        challenger.observe_bytes(&statement.message);
-        challenger.observe_bytes(&statement.internal_key);
-        challenger.observe_bytes(&[u8::from(statement.output_negated)]);
-        challenger.observe_bytes(&(authorization.tap_path_order.len() as u64).to_le_bytes());
-        challenger.observe_bytes(&authorization.tap_path_order);
-        challenger.observe_bytes(
-            &crate::wire::encode(metadata).expect("metadata has a canonical encoding"),
-        );
-    }
+    verify_committed_key_batch_with_profile(&statements, &proof.shrincs_proof, profile)
 }
 
 pub fn derive_output_key(internal_key: &[u8; 32], tree_root: &[u8; 32]) -> Result<[u8; 32]> {
@@ -518,7 +186,7 @@ pub fn output_opening(
     tap_tweak: &[u8; 32],
 ) -> Result<RecoverablePublicOpening> {
     derive_public_opening(*internal_key, *tap_tweak)
-        .context("derive recoverable Flockroot output opening")
+        .context("derive explicit-tweak Flockroot output opening")
 }
 
 fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {

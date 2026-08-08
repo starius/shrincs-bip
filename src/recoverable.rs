@@ -59,6 +59,33 @@ pub fn derive_public_opening(
     })
 }
 
+pub fn recover_public_opening(
+    output_key: [u8; 32],
+    signed_tweak: [u8; 32],
+) -> Result<RecoverablePublicOpening> {
+    let secp = Secp256k1::verification_only();
+    let output_xonly = XOnlyPublicKey::from_byte_array(output_key).context("invalid output key")?;
+    let output = PublicKey::from_x_only_public_key(output_xonly, Parity::Even);
+    let negative_tweak = negate_scalar_bytes(signed_tweak);
+    let effective_internal_key = if scalar_is_zero(&negative_tweak) {
+        output
+    } else {
+        output
+            .add_exp_tweak(
+                &secp,
+                &scalar_from_bytes(negative_tweak).context("invalid signed TapTweak scalar")?,
+            )
+            .context("signed TapTweak produces the point at infinity")?
+    };
+    let output_parity = effective_internal_key.x_only_public_key().1;
+    Ok(RecoverablePublicOpening {
+        output_key,
+        effective_internal_key,
+        signed_tweak,
+        output_parity,
+    })
+}
+
 pub fn derive_key_pair(
     internal_secret: [u8; 32],
     tap_tweak: [u8; 32],

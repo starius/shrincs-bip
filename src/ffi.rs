@@ -1,16 +1,9 @@
-use crate::cisa::{
-    CisaMessage, HalfAggregateSignature, full_recover_key, full_verify, half_recover_key,
-    half_verify,
-};
 use crate::protocol::{BlockStatement, FlockrootBlockProof, verify_block};
-use crate::recoverable::recover_public_key;
-use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
+use secp256k1::{Secp256k1, XOnlyPublicKey, schnorr::Signature};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-const FULL_CISA_MARKER: u8 = 0x04;
-const HALF_CISA_MARKER: u8 = 0x05;
-const NEGATED_MARKER_BIT: u8 = 0x80;
+const KEY_SPEND_PAYLOAD_SIZE: usize = 96;
 
 #[derive(Debug)]
 struct WireStatement {
@@ -78,144 +71,40 @@ fn parse_wire(bytes: &[u8]) -> Option<Vec<WireStatement>> {
 }
 
 fn authenticate_statements(wire: &[WireStatement]) -> Option<Vec<BlockStatement>> {
+    let secp = Secp256k1::verification_only();
     let mut expected = Vec::with_capacity(wire.len());
-    let mut start = 0usize;
-    while start < wire.len() {
-        let group = wire[start].group;
-        let mut end = start + 1;
-        while end < wire.len() && wire[end].group == group {
-            end += 1;
-        }
-        if wire[end..].iter().any(|statement| statement.group == group) {
+    let mut previous_group = None;
+    for statement in wire {
+        if previous_group.is_some_and(|group| statement.group < group) {
             return None;
         }
-        authenticate_group(&wire[start..end], &mut expected)?;
-        start = end;
-    }
-    Some(expected)
-}
-
-fn authenticate_group(group: &[WireStatement], expected: &mut Vec<BlockStatement>) -> Option<()> {
-    if group.iter().all(|statement| statement.payload.len() == 64) {
-        for statement in group {
-            let signature: [u8; 64] = statement.payload.as_slice().try_into().ok()?;
-            let recovered =
-                recover_public_key(&statement.output_key, &statement.message, &signature).ok()?;
-            let (internal, parity) = recovered.x_only_public_key();
-            expected.push(BlockStatement {
-                output_key: statement.output_key,
-                message: statement.message,
-                internal_key: internal.serialize(),
-                output_negated: parity == Parity::Odd,
-            });
-        }
-        return Some(());
-    }
-
-    let marker = group.first()?.payload.last().copied()? & !NEGATED_MARKER_BIT;
-    if marker != FULL_CISA_MARKER && marker != HALF_CISA_MARKER {
-        return None;
-    }
-    if group.iter().any(|statement| {
-        statement
-            .payload
-            .last()
-            .copied()
-            .map(|byte| byte & !NEGATED_MARKER_BIT)
-            != Some(marker)
-    }) {
-        return None;
-    }
-
-    let messages = group
-        .iter()
-        .map(|statement| CisaMessage {
-            label: statement.output_key,
-            message: statement.message,
-        })
-        .collect::<Vec<_>>();
-    let carrier = group
-        .iter()
-        .enumerate()
-        .filter(|(_, statement)| statement.payload.len() != 33)
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    if carrier.len() != 1 {
-        return None;
-    }
-    let carrier = carrier[0];
-    let mut keys = Vec::with_capacity(group.len());
-    for (index, statement) in group.iter().enumerate() {
-        if index == carrier {
-            keys.push(None);
-            continue;
-        }
-        let x: [u8; 32] = statement.payload.get(..32)?.try_into().ok()?;
-        let x = XOnlyPublicKey::from_byte_array(x).ok()?;
-        keys.push(Some(PublicKey::from_x_only_public_key(x, Parity::Even)));
-    }
-
-    let recovered = if marker == FULL_CISA_MARKER {
-        if group[carrier].payload.len() != 65 {
+        previous_group = Some(statement.group);
+        if statement.payload.len() != KEY_SPEND_PAYLOAD_SIZE {
             return None;
         }
-        let signature: [u8; 64] = group[carrier].payload[..64].try_into().ok()?;
-        let recovered = full_recover_key(&messages, &keys, &signature, carrier).ok()?;
-        let mut complete = keys.clone();
-        complete[carrier] = Some(recovered);
-        let complete = complete.into_iter().collect::<Option<Vec<_>>>()?;
-        if !full_verify(&messages, &complete, &signature).ok()? {
-            return None;
-        }
-        recovered
-    } else {
-        let expected_len = group.len().checked_mul(32)?.checked_add(33)?;
-        if group[carrier].payload.len() != expected_len {
-            return None;
-        }
-        let public_nonces = group[carrier].payload[..32 * group.len()]
-            .chunks_exact(32)
-            .map(|nonce| nonce.try_into().ok())
-            .collect::<Option<Vec<[u8; 32]>>>()?;
-        let response = group[carrier].payload[32 * group.len()..32 * group.len() + 32]
-            .try_into()
+        let output_key = XOnlyPublicKey::from_byte_array(statement.output_key).ok()?;
+        let signature: [u8; 64] = statement.payload[..64].try_into().ok()?;
+        output_key
+            .verify(
+                &secp,
+                &statement.message,
+                &Signature::from_byte_array(signature),
+            )
             .ok()?;
-        let signature = HalfAggregateSignature {
-            public_nonces,
-            response,
-        };
-        let recovered = half_recover_key(&messages, &keys, &signature, carrier).ok()?;
-        let mut complete = keys.clone();
-        complete[carrier] = Some(recovered);
-        let complete = complete.into_iter().collect::<Option<Vec<_>>>()?;
-        if !half_verify(&messages, &complete, &signature).ok()? {
-            return None;
-        }
-        recovered
-    };
-    if recovered.x_only_public_key().1 != Parity::Even {
-        return None;
-    }
-    keys[carrier] = Some(recovered);
-
-    for (statement, key) in group.iter().zip(keys) {
-        let key = key?;
         expected.push(BlockStatement {
             output_key: statement.output_key,
             message: statement.message,
-            internal_key: key.x_only_public_key().0.serialize(),
-            output_negated: statement.payload.last().copied()? & NEGATED_MARKER_BIT != 0,
+            signed_tweak: statement.payload[64..].try_into().ok()?,
         });
     }
-    Some(())
+    Some(expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cisa::{full_sign, half_aggregate, half_sign};
-    use crate::recoverable::{derive_key_pair, sign};
-    use sha2::{Digest, Sha256};
+    use crate::recoverable::derive_key_pair;
+    use secp256k1::Keypair;
 
     fn secret(value: u8) -> [u8; 32] {
         let mut secret = [0u8; 32];
@@ -223,120 +112,48 @@ mod tests {
         secret
     }
 
-    fn cisa_messages(count: usize) -> Vec<CisaMessage> {
-        (0..count)
-            .map(|index| CisaMessage {
-                label: Sha256::digest(format!("output-{index}")).into(),
-                message: Sha256::digest(format!("message-{index}")).into(),
-            })
-            .collect()
-    }
-
-    fn cisa_wire(
-        messages: &[CisaMessage],
-        public_keys: &[PublicKey],
-        carrier: usize,
-        marker: u8,
-        carrier_payload: Vec<u8>,
-    ) -> Vec<WireStatement> {
-        messages
-            .iter()
-            .zip(public_keys)
-            .enumerate()
-            .map(|(index, (message, public_key))| {
-                let output_negated = index % 2 == 1;
-                let marker = marker
-                    | if output_negated {
-                        NEGATED_MARKER_BIT
-                    } else {
-                        0
-                    };
-                let payload = if index == carrier {
-                    let mut payload = carrier_payload.clone();
-                    payload.push(marker);
-                    payload
-                } else {
-                    let mut payload = public_key.x_only_public_key().0.serialize().to_vec();
-                    payload.push(marker);
-                    payload
-                };
-                WireStatement {
-                    group: 7,
-                    output_key: message.label,
-                    message: message.message,
-                    payload,
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn authenticates_an_ordinary_recoverable_signature() {
+    fn signed_wire() -> WireStatement {
+        let secp = Secp256k1::new();
         let keys = derive_key_pair(secret(3), secret(9)).unwrap();
         let message = [0x42; 32];
-        let signature = sign(&keys, &message, &[0; 32]).unwrap();
-        let wire = [WireStatement {
+        let keypair = Keypair::from_secret_key(&secp, &keys.output_secret);
+        let signature = secp.sign_schnorr_no_aux_rand(&message, &keypair);
+        let mut payload = signature.to_byte_array().to_vec();
+        payload.extend_from_slice(&keys.signed_tweak);
+        WireStatement {
             group: 0,
             output_key: keys.output_key,
             message,
-            payload: signature.to_vec(),
-        }];
-        let expected = authenticate_statements(&wire).unwrap();
-        assert_eq!(
-            expected[0].internal_key,
-            keys.effective_internal_key
-                .x_only_public_key()
-                .0
-                .serialize()
-        );
-        assert_eq!(
-            expected[0].output_negated,
-            keys.output_parity == Parity::Odd
-        );
+            payload,
+        }
     }
 
     #[test]
-    fn authenticates_full_cisa_and_rejects_a_changed_signature() {
-        let messages = cisa_messages(4);
-        let secrets = (1..=4).map(secret).collect::<Vec<_>>();
-        let (signature, public_keys) = full_sign(&secrets, &messages).unwrap();
-        let mut wire = cisa_wire(
-            &messages,
-            &public_keys,
-            2,
-            FULL_CISA_MARKER,
-            signature.to_vec(),
-        );
+    fn authenticates_bip340_signature_and_explicit_tweak() {
+        let wire = [signed_wire()];
         let expected = authenticate_statements(&wire).unwrap();
-        assert_eq!(expected.len(), 4);
-        assert!(expected[1].output_negated);
-        wire[2].payload[40] ^= 1;
-        assert!(authenticate_statements(&wire).is_none_or(|changed| changed != expected));
+        assert_eq!(expected[0].output_key, wire[0].output_key);
+        assert_eq!(expected[0].signed_tweak, wire[0].payload[64..]);
     }
 
     #[test]
-    fn authenticates_half_cisa_and_rejects_a_changed_nonce() {
-        let messages = cisa_messages(4);
-        let signed = (1..=4)
-            .map(secret)
-            .zip(messages.iter().copied())
-            .map(|(secret, message)| half_sign(secret, message).unwrap())
-            .collect::<Vec<_>>();
-        let signatures = signed.iter().map(|item| item.0).collect::<Vec<_>>();
-        let public_keys = signed.iter().map(|item| item.1).collect::<Vec<_>>();
-        let aggregate = half_aggregate(&messages, &signatures).unwrap();
-        let mut carrier_payload = aggregate.public_nonces.concat();
-        carrier_payload.extend_from_slice(&aggregate.response);
-        let mut wire = cisa_wire(
-            &messages,
-            &public_keys,
-            1,
-            HALF_CISA_MARKER,
-            carrier_payload,
-        );
-        let expected = authenticate_statements(&wire).unwrap();
-        assert_eq!(expected.len(), 4);
-        wire[1].payload[0] ^= 1;
-        assert!(authenticate_statements(&wire).is_none_or(|changed| changed != expected));
+    fn rejects_signature_and_tweak_payload_mutations() {
+        let mut wire = [signed_wire()];
+        wire[0].payload[12] ^= 1;
+        assert!(authenticate_statements(&wire).is_none());
+
+        let mut wire = [signed_wire()];
+        wire[0].payload.pop();
+        assert!(authenticate_statements(&wire).is_none());
+    }
+
+    #[test]
+    fn rejects_noncanonical_group_order() {
+        let first = signed_wire();
+        let mut second = signed_wire();
+        second.group = 1;
+        let mut third = signed_wire();
+        third.group = 0;
+        assert!(authenticate_statements(&[first, second, third]).is_none());
     }
 }

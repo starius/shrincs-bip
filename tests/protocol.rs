@@ -115,8 +115,7 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     let expected = BlockStatement {
         output_key: keys.output_key,
         message,
-        internal_key,
-        output_negated: opening.output_parity == secp256k1::Parity::Odd,
+        signed_tweak: opening.signed_tweak,
     };
     let started = Instant::now();
     let proof = prove_block(&[authorization]).unwrap();
@@ -130,14 +129,14 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     );
 
     let mut changed = proof.clone();
-    changed.scalar_sum[0] ^= 1;
-    assert!(verify_block(&[expected], &changed).is_err());
-
-    let mut changed = proof.clone();
     changed.authorizations[0].tap_path_order[0] ^= 1;
     assert!(verify_block(&[expected], &changed).is_err());
 
-    let mut changed = proof;
-    changed.commitment.root[0] ^= 1;
+    let mut changed = proof.clone();
+    changed.shrincs_proof.commitment.root[0] ^= 1;
     assert!(verify_block(&[expected], &changed).is_err());
+
+    let mut changed_statement = expected;
+    changed_statement.signed_tweak[0] ^= 1;
+    assert!(verify_block(&[changed_statement], &proof).is_err());
 }
