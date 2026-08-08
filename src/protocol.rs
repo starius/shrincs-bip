@@ -1,4 +1,4 @@
-use crate::recoverable::{RecoverablePublicOpening, derive_public_opening, recover_public_key};
+use crate::recoverable::{RecoverablePublicOpening, derive_public_opening};
 use crate::shrincs::{
     STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
 };
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PQ_LEAF_VERSION: u8 = 0;
-const BLOCK_PROOF_DOMAIN: &[u8] = b"flockroot-scalar-batch-v0";
+const BLOCK_PROOF_DOMAIN: &[u8] = b"flockroot-scalar-batch-v1";
 const CURVE_ORDER: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
     0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
@@ -39,8 +39,6 @@ pub struct BlockAuthorization {
     pub tap_path: Vec<[u8; 32]>,
     #[serde(with = "hex32")]
     pub message: [u8; 32],
-    #[serde(with = "hex64")]
-    pub output_signature: [u8; 64],
     pub signature: StatefulSignature,
 }
 
@@ -53,7 +51,8 @@ pub struct PublicAuthorization {
 pub struct BlockStatement {
     pub output_key: [u8; 32],
     pub message: [u8; 32],
-    pub output_signature: [u8; 64],
+    pub internal_key: [u8; 32],
+    pub output_negated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +83,7 @@ pub fn prove_block_with_profile(
         "too many Flockroot authorizations"
     );
     let mut public = Vec::with_capacity(authorizations.len());
+    let mut expected = Vec::with_capacity(authorizations.len());
     let mut traces = Vec::with_capacity(authorizations.len());
     let mut negated = Vec::with_capacity(authorizations.len());
     for authorization in authorizations {
@@ -95,24 +95,16 @@ pub fn prove_block_with_profile(
             opening.output_key == authorization.output_key,
             "Flockroot output opening does not match the witness program"
         );
-        let recovered = recover_public_key(
-            &authorization.output_key,
-            &authorization.message,
-            &authorization.output_signature,
-        )?;
-        ensure!(
-            recovered == opening.effective_internal_key,
-            "recoverable signature opens a different internal key"
-        );
-        let (recovered_x, recovered_parity) = recovered.x_only_public_key();
-        ensure!(
-            recovered_x.serialize() == authorization.internal_key,
-            "recoverable signature opens a different internal x-coordinate"
-        );
         public.push(PublicAuthorization {
             tap_path_order: tap_path_order.clone(),
         });
-        negated.push(recovered_parity == Parity::Odd);
+        negated.push(opening.output_parity == Parity::Odd);
+        expected.push(BlockStatement {
+            output_key: authorization.output_key,
+            message: authorization.message,
+            internal_key: authorization.internal_key,
+            output_negated: opening.output_parity == Parity::Odd,
+        });
         traces.push(build_committed_trace(
             &authorization.public_key,
             CommittedTaprootOpening {
@@ -127,14 +119,6 @@ pub fn prove_block_with_profile(
             None,
         )?);
     }
-    let expected = authorizations
-        .iter()
-        .map(|authorization| BlockStatement {
-            output_key: authorization.output_key,
-            message: authorization.message,
-            output_signature: authorization.output_signature,
-        })
-        .collect::<Vec<_>>();
     let coefficients = batch_coefficients(&expected);
     let (compressions, constraints, metadata, tweak_positions) = combine_traces(&traces)?;
     let compression_count = compressions
@@ -155,7 +139,7 @@ pub fn prove_block_with_profile(
     );
     let (proof, commitment) = binding.circuit.prove_with_profile(profile, &mut challenger);
     Ok(FlockrootBlockProof {
-        version: 5,
+        version: 6,
         authorizations: public,
         metadata,
         compression_count,
@@ -174,7 +158,7 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 5, "unsupported Flockroot proof version");
+    ensure!(proof.version == 6, "unsupported Flockroot proof version");
     ensure!(
         expected.len() == proof.authorizations.len(),
         "Flockroot statement count mismatch"
@@ -185,7 +169,6 @@ pub fn verify_block_with_profile(
         "too many Flockroot statements"
     );
     let coefficients = batch_coefficients(expected);
-    let mut recovered_keys = Vec::with_capacity(expected.len());
     let mut traces = Vec::with_capacity(expected.len());
     let hidden_key = ShrincsPublicKey {
         pk_seed: [0; 16],
@@ -197,12 +180,6 @@ pub fn verify_block_with_profile(
             authorization.tap_path_order.iter().all(|order| *order <= 1),
             "invalid Taproot path order bit"
         );
-        let recovered = recover_public_key(
-            &statement.output_key,
-            &statement.message,
-            &statement.output_signature,
-        )?;
-        let internal_key = recovered.x_only_public_key().0.serialize();
         let tap_path = vec![[0; 32]; authorization.tap_path_order.len()];
         let metadata = proof
             .metadata
@@ -211,7 +188,7 @@ pub fn verify_block_with_profile(
         traces.push(build_committed_trace(
             &hidden_key,
             CommittedTaprootOpening {
-                internal_key: &internal_key,
+                internal_key: &statement.internal_key,
                 tap_tweak: &[0; 32],
                 tap_path: &tap_path,
                 tap_path_order: &authorization.tap_path_order,
@@ -221,16 +198,15 @@ pub fn verify_block_with_profile(
             None,
             Some(metadata),
         )?);
-        recovered_keys.push(recovered);
     }
     ensure!(
         proof.metadata.len() == expected.len(),
         "Flockroot metadata count mismatch"
     );
-    verify_batched_output_relation(expected, &recovered_keys, &coefficients, &proof.scalar_sum)?;
-    let negated = recovered_keys
+    verify_batched_output_relation(expected, &coefficients, &proof.scalar_sum)?;
+    let negated = expected
         .iter()
-        .map(|key| key.x_only_public_key().1 == Parity::Odd)
+        .map(|statement| statement.output_negated)
         .collect::<Vec<_>>();
     let (compressions, constraints, metadata, tweak_positions) = combine_traces(&traces)?;
     ensure!(metadata == proof.metadata, "Flockroot metadata mismatch");
@@ -368,14 +344,15 @@ fn bridge_batch(
 }
 
 fn batch_coefficients(expected: &[BlockStatement]) -> Vec<[u64; 2]> {
-    let mut seed_input = Vec::with_capacity(8 + expected.len() * 128);
+    let mut seed_input = Vec::with_capacity(8 + expected.len() * 97);
     seed_input.extend_from_slice(&(expected.len() as u64).to_le_bytes());
     for statement in expected {
         seed_input.extend_from_slice(&statement.output_key);
         seed_input.extend_from_slice(&statement.message);
-        seed_input.extend_from_slice(&statement.output_signature);
+        seed_input.extend_from_slice(&statement.internal_key);
+        seed_input.push(u8::from(statement.output_negated));
     }
-    let seed = tagged_hash("Flockroot/batch-seed", &seed_input);
+    let seed = tagged_hash("Flockroot/batch-seed-v1", &seed_input);
     expected
         .iter()
         .enumerate()
@@ -383,7 +360,7 @@ fn batch_coefficients(expected: &[BlockStatement]) -> Vec<[u64; 2]> {
             let mut input = [0u8; 40];
             input[..32].copy_from_slice(&seed);
             input[32..].copy_from_slice(&(index as u64).to_le_bytes());
-            let digest = tagged_hash("Flockroot/batch-coefficient", &input);
+            let digest = tagged_hash("Flockroot/batch-coefficient-v1", &input);
             let mut coefficient = [
                 u64::from_le_bytes(digest[..8].try_into().unwrap()),
                 u64::from_le_bytes(digest[8..16].try_into().unwrap()),
@@ -398,13 +375,12 @@ fn batch_coefficients(expected: &[BlockStatement]) -> Vec<[u64; 2]> {
 
 fn verify_batched_output_relation(
     expected: &[BlockStatement],
-    recovered: &[PublicKey],
     coefficients: &[[u64; 2]],
     scalar_sum: &[u64; 7],
 ) -> Result<()> {
     let secp = Secp256k1::verification_only();
     let mut terms = Vec::with_capacity(expected.len() * 2 + 1);
-    for ((statement, recovered), coefficient) in expected.iter().zip(recovered).zip(coefficients) {
+    for (statement, coefficient) in expected.iter().zip(coefficients) {
         let mut alpha_bytes = [0u8; 32];
         alpha_bytes[16..24].copy_from_slice(&coefficient[1].to_be_bytes());
         alpha_bytes[24..].copy_from_slice(&coefficient[0].to_be_bytes());
@@ -418,10 +394,20 @@ fn verify_batched_output_relation(
                 .mul_tweak(&secp, &alpha)
                 .context("invalid output coefficient")?,
         );
+        let internal = PublicKey::from_x_only_public_key(
+            XOnlyPublicKey::from_byte_array(statement.internal_key)
+                .context("invalid internal key")?,
+            Parity::Even,
+        );
+        let effective_internal = if statement.output_negated {
+            internal.negate(&secp)
+        } else {
+            internal
+        };
         terms.push(
-            recovered
+            effective_internal
                 .mul_tweak(&secp, &alpha)
-                .context("invalid recovered-key coefficient")?
+                .context("invalid internal-key coefficient")?
                 .negate(&secp),
         );
     }
@@ -461,7 +447,7 @@ fn bind_block_statement(
     compression_count: u32,
     scalar_sum: &[u64; 7],
 ) {
-    challenger.observe_label(b"flockroot-scalar-batch-statement-v0");
+    challenger.observe_label(b"flockroot-scalar-batch-statement-v1");
     challenger.observe_bytes(&(expected.len() as u64).to_le_bytes());
     challenger.observe_bytes(&compression_count.to_le_bytes());
     for limb in scalar_sum {
@@ -471,7 +457,8 @@ fn bind_block_statement(
     {
         challenger.observe_bytes(&statement.output_key);
         challenger.observe_bytes(&statement.message);
-        challenger.observe_bytes(&statement.output_signature);
+        challenger.observe_bytes(&statement.internal_key);
+        challenger.observe_bytes(&[u8::from(statement.output_negated)]);
         challenger.observe_bytes(&(authorization.tap_path_order.len() as u64).to_le_bytes());
         challenger.observe_bytes(&authorization.tap_path_order);
         challenger.observe_bytes(
@@ -597,34 +584,6 @@ mod hex32_vec {
                 .collect()
         } else {
             Vec::<[u8; 32]>::deserialize(deserializer)
-        }
-    }
-}
-
-mod hex64 {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.serialize_str(&hex::encode(bytes))
-        } else {
-            bytes.as_slice().serialize(serializer)
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
-        if deserializer.is_human_readable() {
-            let value = String::deserialize(deserializer)?;
-            let bytes = hex::decode(value).map_err(serde::de::Error::custom)?;
-            bytes.try_into().map_err(|value: Vec<u8>| {
-                serde::de::Error::custom(format!("expected 64 bytes, got {}", value.len()))
-            })
-        } else {
-            Vec::<u8>::deserialize(deserializer)?
-                .try_into()
-                .map_err(|value: Vec<u8>| {
-                    serde::de::Error::custom(format!("expected 64 bytes, got {}", value.len()))
-                })
         }
     }
 }

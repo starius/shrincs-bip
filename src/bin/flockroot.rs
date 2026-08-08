@@ -5,7 +5,7 @@ use flockroot_shrincs::{
     BatchProof, BatchStatement, BlockAuthorization, BlockStatement, FlockrootBlockProof,
     LigeritoProfile,
     ec_proof::{EcOpeningWitness, prove_ec_openings, verify_ec_openings},
-    protocol::{derive_output_key, tap_tweak},
+    protocol::{derive_output_key, output_opening, pq_root, tap_tweak},
     prove_batch_with_profile, prove_block_with_profile, verify_batch_with_profile,
     verify_block_with_profile,
 };
@@ -162,12 +162,20 @@ fn main() -> Result<()> {
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
             let expected = authorizations
                 .iter()
-                .map(|authorization| BlockStatement {
-                    output_key: authorization.output_key,
-                    message: authorization.message,
-                    output_signature: authorization.output_signature,
+                .map(|authorization| {
+                    let tweak = tap_tweak(
+                        &authorization.internal_key,
+                        &pq_root(&authorization.public_key, &authorization.tap_path),
+                    );
+                    let opening = output_opening(&authorization.internal_key, &tweak)?;
+                    Ok(BlockStatement {
+                        output_key: authorization.output_key,
+                        message: authorization.message,
+                        internal_key: authorization.internal_key,
+                        output_negated: opening.output_parity == secp256k1::Parity::Odd,
+                    })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             verify_block_with_profile(&expected, &proof, profile.into())?;
             println!("verified {} Flockroot spends", expected.len());
         }

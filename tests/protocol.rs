@@ -2,7 +2,7 @@ use flockroot_shrincs::protocol::{
     derive_output_key, derive_output_key_from_opening, output_opening, pq_leaf, pq_root, tap_tweak,
     taproot_tree_root,
 };
-use flockroot_shrincs::recoverable::{derive_key_pair, sign};
+use flockroot_shrincs::recoverable::derive_key_pair;
 use flockroot_shrincs::{
     BatchStatement, BlockAuthorization, BlockStatement, StatefulMetadata, prove_block,
     verify_block, wire,
@@ -102,7 +102,6 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     let tweak = tap_tweak(&internal_key, &root);
     let keys = derive_key_pair(secret, tweak).unwrap();
     let message: [u8; 32] = statement.message.clone().try_into().unwrap();
-    let output_signature = sign(&keys, &message, &[0; 32]).unwrap();
     let opening = output_opening(&internal_key, &tweak).unwrap();
     assert_eq!(opening.output_key, keys.output_key);
     let authorization = BlockAuthorization {
@@ -111,13 +110,13 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
         public_key: statement.public_key,
         tap_path,
         message,
-        output_signature,
         signature: statement.signature,
     };
     let expected = BlockStatement {
         output_key: keys.output_key,
         message,
-        output_signature,
+        internal_key,
+        output_negated: opening.output_parity == secp256k1::Parity::Odd,
     };
     let started = Instant::now();
     let proof = prove_block(&[authorization]).unwrap();
