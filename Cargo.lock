@@ -437,6 +437,7 @@ dependencies = [
  "flock-core",
  "flock-prover",
  "hex",
+ "hmac",
  "libc",
  "memmap2",
  "num-bigint",

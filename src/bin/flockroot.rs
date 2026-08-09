@@ -6,10 +6,11 @@ use flockroot_shrincs::{
     LigeritoProfile,
     ec_proof::{EcOpeningWitness, prove_ec_openings, verify_ec_openings},
     protocol::{derive_output_key, output_opening, pq_root, tap_tweak},
-    prove_batch_with_profile, prove_block_with_profile, verify_batch_with_profile,
-    verify_block_with_profile,
+    prove_batch_with_profile, prove_block_with_profile,
+    signer::{keygen_balanced_batch, sign_independent_batch},
+    verify_batch_with_profile, verify_block_with_profile,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Instant};
 
 #[derive(Parser)]
@@ -75,6 +76,20 @@ enum Command {
         #[arg(long)]
         proof: PathBuf,
     },
+    KeygenStatefulBatch {
+        #[arg(long)]
+        seeds: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        depth: u8,
+    },
+    SignStatefulBatch {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     BenchFlockSha {
         #[arg(long)]
         compressions: usize,
@@ -85,6 +100,19 @@ enum Command {
         #[arg(long)]
         count: usize,
     },
+}
+
+#[derive(Deserialize)]
+struct StatefulSignItem {
+    secret_key: String,
+    leaf_index: u64,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct GeneratedKeyJson {
+    secret_key: String,
+    public_key: flockroot_shrincs::ShrincsPublicKey,
 }
 
 fn read_statements(path: &PathBuf) -> Result<Vec<BatchStatement>> {
@@ -227,6 +255,71 @@ fn main() -> Result<()> {
                 "circuit_bits={}",
                 1u64.checked_shl(proof.shrincs_proof.commitment.params.m as u32)
                     .unwrap_or(0)
+            );
+        }
+        Command::KeygenStatefulBatch {
+            seeds,
+            output,
+            depth,
+        } => {
+            let bytes =
+                std::fs::read(&seeds).with_context(|| format!("read {}", seeds.display()))?;
+            let encoded_seeds: Vec<String> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", seeds.display()))?;
+            let seeds = encoded_seeds
+                .iter()
+                .map(|seed| {
+                    let bytes = hex::decode(seed).context("decode key-generation seed")?;
+                    bytes.try_into().map_err(|bytes: Vec<u8>| {
+                        anyhow::anyhow!("seed has length {}, expected 48", bytes.len())
+                    })
+                })
+                .collect::<Result<Vec<[u8; 48]>>>()?;
+            let started = Instant::now();
+            let keys = keygen_balanced_batch(&seeds, depth)?;
+            let keys = keys
+                .into_iter()
+                .map(|key| GeneratedKeyJson {
+                    secret_key: hex::encode(key.secret_key),
+                    public_key: key.public_key,
+                })
+                .collect::<Vec<_>>();
+            std::fs::write(&output, serde_json::to_vec(&keys)?)
+                .with_context(|| format!("write {}", output.display()))?;
+            println!(
+                "generated {} independent depth-{} SHRINCS keys in {:.3}s",
+                keys.len(),
+                depth,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        Command::SignStatefulBatch { request, output } => {
+            let bytes =
+                std::fs::read(&request).with_context(|| format!("read {}", request.display()))?;
+            let request: Vec<StatefulSignItem> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", request.display()))?;
+            let items = request
+                .iter()
+                .map(|item| {
+                    Ok((
+                        hex::decode(&item.secret_key).context("decode SHRINCS secret key")?,
+                        item.leaf_index,
+                        hex::decode(&item.message).context("decode signing message")?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let started = Instant::now();
+            let signatures = sign_independent_batch(&items)?;
+            let signatures = signatures
+                .into_iter()
+                .map(|signature| hex::encode(signature.bytes))
+                .collect::<Vec<_>>();
+            std::fs::write(&output, serde_json::to_vec(&signatures)?)
+                .with_context(|| format!("write {}", output.display()))?;
+            println!(
+                "signed {} independent stateful SHRINCS messages in {:.3}s",
+                signatures.len(),
+                started.elapsed().as_secs_f64()
             );
         }
         Command::BenchFlockSha {

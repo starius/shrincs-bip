@@ -11,6 +11,10 @@ crate-type = ["rlib", "staticlib"]
 name = "flockroot"
 path = "src/bin/flockroot.rs"
 
+[[bin]]
+name = "flockroot-regtest"
+path = "src/bin/flockroot-regtest.rs"
+
 [dependencies]
 anyhow = "1.0"
 bincode = "1.3"
@@ -18,6 +22,7 @@ clap = { version = "4.5", features = ["derive"] }
 flock-core = { path = "../../flock-secp/crates/flock-core" }
 flock-prover = { path = "../../flock-secp/crates/flock-prover" }
 hex = "0.4"
+hmac = "0.12"
 libc = "0.2"
 memmap2 = "0.9"
 num-bigint = "0.4"
