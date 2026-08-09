@@ -206,6 +206,8 @@ fn prove_batch_inner(
     mode: BatchMode,
     profile: LigeritoProfile,
 ) -> Result<BatchProof> {
+    let prove_started = Instant::now();
+    let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
     ensure!(!inputs.is_empty(), "empty SHRINCS batch");
     let trace_started = Instant::now();
     let trace_cache = std::env::var_os("FLOCKROOT_TRACE_CACHE_DIR").map(PathBuf::from);
@@ -234,6 +236,16 @@ fn prove_batch_inner(
     let setup = BridgeSetup::with_profile(compressions.len(), profile);
     let spill_dir = std::env::var_os("FLOCKROOT_SPILL_DIR").map(PathBuf::from);
 
+    if timing {
+        eprintln!(
+            "flockroot relation setup: {:.3}s, {} compressions, {} slots, m={}",
+            trace_started.elapsed().as_secs_f64(),
+            compressions.len(),
+            setup.slots,
+            setup.r1cs.m,
+        );
+    }
+
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
     let public = inputs.iter().map(|input| input.public).collect::<Vec<_>>();
     bind_public_batch(&mut challenger, &public, &metadata, mode);
@@ -241,6 +253,7 @@ fn prove_batch_inner(
     let (commitment, checks, retained_pcs, mut retained_witness) = if let Some(directory) =
         spill_dir.as_deref()
     {
+        let phase = Instant::now();
         let z_packed = setup.build_z_packed(&compressions);
         debug_assert!(
             setup.r1cs.satisfies_packed(&z_packed),
@@ -248,25 +261,63 @@ fn prove_batch_inner(
         );
         let retained_witness = SpilledWitness::write(directory, &z_packed)?;
         drop(z_packed);
+        if timing {
+            eprintln!(
+                "flockroot witness build/spill: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
+
+        let phase = Instant::now();
         let (commitment, prover_data) = {
             let mapped_z = retained_witness.map()?;
             pcs::commit(mapped_z.as_slice(), &setup.pcs_params)
         };
         let retained_pcs = RetainedPcs::Spilled(SpilledProverData::write(directory, prover_data)?);
+        if timing {
+            eprintln!(
+                "flockroot commit/spill: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
 
+        let phase = Instant::now();
         let a_packed = setup.build_a_packed(&compressions);
         let spilled_a = SpilledF128::write(directory, "flock-a-", &a_packed)?;
         drop(a_packed);
+        if timing {
+            eprintln!(
+                "flockroot A build/spill: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
+
+        let phase = Instant::now();
         let b_packed = setup.build_b_packed(&compressions);
         let spilled_b = SpilledF128::write(directory, "flock-b-", &b_packed)?;
         drop(b_packed);
+        if timing {
+            eprintln!(
+                "flockroot B build/spill: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
+
+        let phase = Instant::now();
         let z_lincheck = {
             let mapped_z = retained_witness.map()?;
             setup.build_lincheck(mapped_z.as_slice())
         };
         let spilled_lincheck = SpilledBytes::write(directory, "flock-lincheck-", &z_lincheck)?;
         drop(z_lincheck);
+        if timing {
+            eprintln!(
+                "flockroot lincheck build/spill: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
 
+        let phase = Instant::now();
         let mapped_z = retained_witness.map()?;
         let mapped_a = spilled_a.map()?;
         let mapped_b = spilled_b.map()?;
@@ -284,6 +335,12 @@ fn prove_batch_inner(
         drop((mapped_z, mapped_a, mapped_b, mapped_lincheck));
         drop((spilled_a, spilled_b, spilled_lincheck));
         flock_core::scratch::clear();
+        if timing {
+            eprintln!(
+                "flockroot zerocheck/lincheck: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
         (
             commitment,
             checks,
@@ -291,12 +348,29 @@ fn prove_batch_inner(
             RetainedWitness::Spilled(retained_witness),
         )
     } else {
+        let phase = Instant::now();
         let (z_packed, a_packed, b_packed, z_lincheck) = setup.build_witness_ab(&compressions);
         debug_assert!(
             setup.r1cs.satisfies_packed(&z_packed),
             "generated bridge witness does not satisfy R1CS"
         );
+        if timing {
+            eprintln!(
+                "flockroot witness/A/B build: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
+
+        let phase = Instant::now();
         let (commitment, prover_data) = pcs::commit(&z_packed, &setup.pcs_params);
+        if timing {
+            eprintln!(
+                "flockroot commitment: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
+
+        let phase = Instant::now();
         let owned_checks = flock_prover::prover::prove_fast_checks_after_commit(
             &setup.r1cs,
             &commitment,
@@ -307,6 +381,12 @@ fn prove_batch_inner(
             setup.r1cs.csc_lincheck_circuit(),
             &mut challenger,
         );
+        if timing {
+            eprintln!(
+                "flockroot zerocheck/lincheck: {:.3}s",
+                phase.elapsed().as_secs_f64()
+            );
+        }
         let flock_prover::prover::ProveChecks {
             zc_proof,
             lc_proof,
@@ -331,24 +411,46 @@ fn prove_batch_inner(
         )
     };
 
+    let phase = Instant::now();
     challenger.observe_label(b"flockroot-wiring-v0");
     let rho = challenger.sample_f128();
     let witness_len = setup.slots * crate::trace::BRIDGE_BLOCK_WORDS;
     let (weights, target) = build_wiring_weights(witness_len, &constraints, rho)?;
+    if timing {
+        eprintln!(
+            "flockroot wiring weights: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
+
+    let phase = Instant::now();
     let wiring_witness = match &mut retained_witness {
         RetainedWitness::Memory(witness) => std::mem::take(witness),
         RetainedWitness::Spilled(witness) => witness.load()?,
     };
     let (wiring, wiring_point) = prove_wiring(weights, wiring_witness, target, &mut challenger);
+    if timing {
+        eprintln!(
+            "flockroot wiring proof: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
     let wiring_claim = PackedDirectClaim {
         point: wiring_point.clone(),
         value: wiring.z_at_point,
         eq_ind: DirectEqInd::EqPoint(wiring_point),
     };
+    let phase = Instant::now();
     let opening_witness = match &retained_witness {
         RetainedWitness::Memory(_) => setup.build_z_packed(&compressions),
         RetainedWitness::Spilled(witness) => witness.load()?,
     };
+    if timing {
+        eprintln!(
+            "flockroot opening witness: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
     let lig_config = setup
         .pcs_params
         .ligerito_prover_config()
@@ -357,6 +459,7 @@ fn prove_batch_inner(
     let c_outer = quirky_outer(&checks.c.point);
     let pre_ab = checks.s_hat_v_ab.as_deref();
     let pre_c = Some(checks.s_hat_v_c.as_slice());
+    let phase = Instant::now();
     let pcs_open = match retained_pcs {
         RetainedPcs::Memory(prover_data) => {
             flock_core::pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
@@ -387,6 +490,16 @@ fn prove_batch_inner(
             )
         }
     };
+    if timing {
+        eprintln!(
+            "flockroot PCS opening: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+        eprintln!(
+            "flockroot total proof: {:.3}s",
+            prove_started.elapsed().as_secs_f64()
+        );
+    }
 
     Ok(BatchProof {
         version: mode.version(),
