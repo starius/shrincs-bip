@@ -135,6 +135,8 @@ Setting `FLOCKROOT_SPILL_DIR` enables the disk-backed prover. It:
    the previous `A`, `B`, `A_next`, and `B_next` peak.
 5. Keeps the final equality claim factored instead of materializing its dense
    table.
+6. Consumes or reloads the retained witness separately for the wiring and PCS
+   phases, avoiding another 32 GiB in-memory copy at circuit `m = 38`.
 
 On Linux the spill writer calls `sync_data` and `posix_fadvise(DONTNEED)` so
 dirty spill pages can be reclaimed instead of silently consuming RAM through
@@ -163,37 +165,38 @@ also rejected.
 
 ## Regtest workload
 
-The largest real regtest run contains:
+The full-block regtest run contains:
 
-- 1,900 Flockroot key spends from 1,900 distinct SegWit v2 addresses;
-- 1,900 stateful SHRINCS authorizations;
+- 9,500 Flockroot key spends from 9,500 distinct SegWit v2 addresses;
+- 9,500 independent stateful SHRINCS authorizations;
 - one Flockroot script-path spend;
 - eight ordinary P2TR key-path spends;
 - eight ordinary P2TR script-path spends.
 
-Two disconnected nodes accepted the same block independently. The block was
-then padded with deterministic coinbase `OP_RETURN` outputs to exercise a
-near-limit block.
+Two disconnected nodes accepted the same block independently. It contains no
+filler: the workload itself is 3,969,472 WU, or 99.24% of the consensus block
+weight limit.
 
-The distinction matters: the useful workload is 1,006,080 WU, while the final
-block is 3,923,540 WU. The remaining 2,917,460 WU is filler. The real workload
-therefore occupies 25.64% of the accepted near-limit block.
+Every authorization uses a separate balanced depth-one FXMSS key and leaf
+index zero. Depth one is the smallest usable balanced stateful tree and adds
+one 16-byte authentication node to each signature. The stateless root is zero
+in these generated benchmark keys, so they are deliberately stateful-only.
+This avoids benchmarking 9,500 spends from one shared stateful key and avoids
+the 224-byte authentication path of the earlier depth-14 setup.
 
-A block filled entirely with these spends would need roughly 10,000
-authorizations. That crosses from circuit `m = 35` to approximately `m = 38`.
-At `m = 38`, each packed `z`, `A`, `B`, and lincheck file is 32 GiB, the Slim
-PCS codeword is approximately 128 GiB, and its Merkle tree is approximately
-8 GiB. The retained spill files alone exceed 264 GiB, while this host has
-about 150 GiB free. The zerocheck and PCS phases also still require large
-in-memory working sets. A fully spend-filled block therefore needs an
-out-of-core zerocheck and an out-of-core NTT/PCS, not just more lifetime
-cleanup and file-backed retained vectors.
+The scalable workload no longer uses Python. Rust performs key generation,
+SHRINCS signing, BIP-341 sighashing, transaction and block serialization,
+proof generation, proof-carrier construction, PoW, negative tests, and block
+submission. The Python Core functional test remains only as a small regression
+test.
 
 ## Measurements
 
-All compilation and measurements ran through Nix on `large`, a 16-vCPU AMD
-EPYC Rome machine with 30 GiB RAM. Rust uses `-C target-cpu=native` and the
-Flock `Slim` profile.
+The earlier 64- through 1,900-spend measurements ran through Nix on `large`, a
+16-vCPU AMD EPYC Rome machine with 30 GiB RAM. The full-block run used a
+22-vCPU Intel C3 machine with 176 GiB RAM, AVX-512, and a 350 GiB local SSD
+scratch filesystem. Rust uses `-C target-cpu=native` and the Flock `Slim`
+profile.
 
 ### Original in-memory baseline
 
@@ -252,26 +255,90 @@ The completed real 1,900-spend run produced:
 | Near-limit block weight | 3,923,540 WU |
 | Workload share of near-limit block | 25.64% |
 
+### Full-block all-Rust run
+
+| Metric | Result |
+|---|---:|
+| Distinct Flockroot addresses | 9,500 |
+| Independent stateful SHRINCS keys | 9,501 |
+| SHRINCS key depth | 1 |
+| Explicit key-spend tx weight, excluding proof | 3,268,000 WU |
+| SHRINCS SHA-256 compressions | 2,498,500 |
+| Circuit | `m = 38` |
+| Complete proof | 695,571 B |
+| Proof carrier data, including magic and version | 695,580 B |
+| Discounted proof contribution, including framing | 695,585 WU |
+| Workload block size | 2,227,279 B |
+| Workload block weight | 3,969,472 WU |
+| Filler | 0 WU |
+| Rust SHRINCS key generation | 0.088 s |
+| Rust SHRINCS signing | 0.120 s |
+| Prove | 1,126.746 s |
+| Core validation, node 0 | 30.995 s |
+| Core validation, node 1 | 31.026 s |
+| Independent Rust proof verification | 29.609 s |
+| Observed peak prover RSS | approximately 169 GiB |
+| Maximum spill usage | approximately 265 GiB |
+| Complete runner wall time | 1,204.087 s |
+
+The transaction weight excluding the proof is 344 WU per key spend. Of each
+spend, 96 bytes are the discounted BIP-340 signature and explicit tweak. The
+remaining weight is transaction structure and outputs. The proof carrier is
+another 695,585 WU. Script-path test spends, ordinary Taproot test spends,
+coinbase, and block framing account for the remaining 5,887 WU.
+
+Trace construction took 0.648 seconds for all 2,498,500 SHA-256 compressions,
+or about 3.86 million compression traces per second across the machine. This
+is not the proof throughput: the complete proof averages about 2,217 logical
+compressions per second because zerocheck, encoding, commitments, disk I/O,
+and PCS opening dominate.
+
 ### Proof breakdown
 
-| Component | 64 spends | 256 spends | 1,900 spends |
-|---|---:|---:|---:|
-| Public authorization/path data | 646 B | 2,566 B | 19,008 B |
-| SHRINCS metadata | 1,992 B | 7,944 B | 58,908 B |
-| Commitment | 65 B | 65 B | 65 B |
-| Zerocheck | 2,920 B | 2,984 B | 3,048 B |
-| Lincheck | 1,360 B | 1,360 B | 1,360 B |
-| Wiring | 792 B | 856 B | 920 B |
-| PCS opening | 217,024 B | 237,024 B | 263,264 B |
-| Complete proof | 224,805 B | 252,805 B | 346,579 B |
+| Component | 64 spends | 256 spends | 1,900 spends | 9,500 spends |
+|---|---:|---:|---:|---:|
+| Public authorization/path data | 646 B | 2,566 B | 19,008 B | 95,008 B |
+| SHRINCS metadata | 1,992 B | 7,944 B | 58,908 B | 294,508 B |
+| Commitment | 65 B | 65 B | 65 B | 65 B |
+| Zerocheck | 2,920 B | 2,984 B | 3,048 B | 3,144 B |
+| Lincheck | 1,360 B | 1,360 B | 1,360 B | 1,360 B |
+| Wiring | 792 B | 856 B | 920 B | 1,016 B |
+| PCS opening | 217,024 B | 237,024 B | 263,264 B | 300,464 B |
+| Complete proof | 224,805 B | 252,805 B | 346,579 B | 695,571 B |
 
 There is no EC gadget, exact-multiplication GKR, scalar aggregate, or public
 array of hidden tweaks in these proofs. The 32-byte explicit tweak is carried
 once per key-spend witness instead.
 
+## Block-template updates
+
+Trace generation is cached by SHRINCS authorization. In a 64-spend probe, a
+cold run had 64 misses, an unchanged run had 64 hits, and replacing one spend
+had 63 hits and one miss. Trace preparation fell to milliseconds, but total
+proof time remained about 8.55 seconds because the global proof dominates.
+
+The current monolithic proof cannot be patched after adding, removing, or
+reordering a Flockroot spend. Those changes alter the ordered statement set,
+Fiat-Shamir transcript, global codeword, and PCS opening. A miner can freeze
+the Flockroot subset and still change the coinbase or add, remove, and reorder
+ordinary transactions; those transactions are not proof inputs. The witness
+commitment and block header must still be rebuilt normally.
+
+Independent fixed-size proof shards would make unchanged shards reusable, but
+the current PCS has a large fixed cost per proof. Multiple shard proofs would
+consume too much block weight. Compact incremental template updates require a
+recursive aggregation or incrementally updateable commitment design rather
+than another cache around the current monolithic proof.
+
 ## Regtest artifacts
 
-Artifacts remain on `large`:
+The full-block artifacts were copied locally to:
+
+```text
+/home/user/flockroot-full-rust-9500
+```
+
+Earlier artifacts remain on `large`:
 
 ```text
 /home/user/flockroot-explicit-64
@@ -302,6 +369,14 @@ block hash:    3657c11b86e11f6e0134cbffe12381144c67f253f0c162958d3d47432df6705e
 proof SHA256:  547fa7f947e2cdab479d0fd60471156c44d0794ad4e314451fbd37beddc9b3ea
 ```
 
+Important 9,500-spend identifiers:
+
+```text
+first scriptPubKey: 5220fe59d60c9d4efe9391cf212cb4365cd0bc324129bb7393044204503ce6c1a24a
+block hash:          6503e26235840f90417e8017b979343dec21c46f6be8c0701678cb25e6785ff0
+proof SHA256:        bd9f7206e05d0dd0f1bd5378210080c825556d4d384912a69cd78e99777b4087
+```
+
 ## Main commits
 
 `/home/user/shrincs-bip/flock`:
@@ -311,12 +386,15 @@ proof SHA256:  547fa7f947e2cdab479d0fd60471156c44d0794ad4e314451fbd37beddc9b3ea
 | `41df429` | Preserve the two previous Flockroot constructions |
 | `3cb0230` | Publish and verify explicit signed TapTweaks |
 | `c9ecdb0` | Add disk-backed block proving mode |
+| `87e1f6e` | Cache traces and reuse disk-backed witnesses |
+| `b20a6d2` | Replace the block-scale Python harness with Rust |
 
 `/home/user/flock-secp`:
 
 | Commit | Change |
 |---|---|
 | `bf73bb2` | Add low-memory file-backed proving support |
+| `0a3f76c` | Add Ligerito profiles through circuit `m = 38` |
 
 `/home/user/bitcoin/flock`:
 
@@ -324,6 +402,7 @@ proof SHA256:  547fa7f947e2cdab479d0fd60471156c44d0794ad4e314451fbd37beddc9b3ea
 |---|---|
 | `2f9112fc8b` | Validate explicit tweaks and discounted proof carriers |
 | `5de44ec161` | Scale Flockroot block workloads |
+| `2edc43767a` | Use independent Rust SHRINCS signers at block scale |
 
 ## Validation performed
 
@@ -336,21 +415,23 @@ proof SHA256:  547fa7f947e2cdab479d0fd60471156c44d0794ad4e314451fbd37beddc9b3ea
 - Variable-depth hidden PQ paths are proved.
 - A normal Flockroot script spend still follows the Taproot control-block path.
 - Ordinary P2TR key and script spends remain valid in the same block.
-- The 64-, 256-, and 1,900-spend near-limit blocks are accepted independently
-  by two disconnected nodes.
+- The 64-, 256-, 1,900-, and 9,500-spend blocks are accepted independently by
+  two disconnected nodes.
+- The 9,500-spend proof also passes the standalone Rust verifier.
+- Rust key generation and signing match an exact Python-generated depth-one
+  vector.
 - The low-memory and prior implementations produce identical 64- and
   512-spend proof bytes.
 - The spill-storage and separate-constraint builders have regression tests.
-- All 425 non-ignored `flock-core`, 85 non-ignored `flock-prover`, and 25
-  non-ignored Flockroot application tests pass in release mode.
+- All non-ignored Flockroot application tests pass in the final Nix release
+  build, including the three Rust signer tests.
 
 ## Limitations
 
-- The useful 1,900-spend workload fills 25.64% of block weight. The accepted
-  near-limit block uses filler for the remainder.
-- Circuit `m = 35` nearly fills the 30 GiB host. A genuinely spend-filled block
-  reaches approximately `m = 38` and needs out-of-core zerocheck and PCS
-  algorithms as well as more than the currently available spill space.
+- Full-block proving requires high-end hardware in the current prototype:
+  about 19 minutes, 169 GiB observed RSS, and 265 GiB of temporary storage.
+- The proof is global. Changing the Flockroot transaction set requires a new
+  proof; cached traces do not materially reduce that cost.
 - Spill files are automatically removed on normal completion, but an
   uncatchable process termination such as `SIGKILL` can leave temporary files
   for operational cleanup.
@@ -376,12 +457,25 @@ nix --extra-experimental-features "nix-command flakes" build . \
   -o /tmp/codex-flockroot/flockroot-explicit-result
 ```
 
-The Core functional workload is:
+Run the all-Rust workload against the modified Core binaries:
+
+```sh
+FLOCKROOT_SPILL_DIR=/mnt/flock-spill/prover \
+FLOCKROOT_TRACE_CACHE_DIR=/mnt/flock-spill/trace-cache \
+/tmp/codex-flockroot/flockroot-explicit-result/bin/flockroot-regtest \
+  --bitcoind /home/user/bitcoin/flock/build/bin/bitcoind \
+  --bitcoin-cli /home/user/bitcoin/flock/build/bin/bitcoin-cli \
+  --work-dir /mnt/flock-spill/regtest \
+  --spends 9500
+```
+
+The smaller Core functional regression is:
 
 ```text
 /home/user/bitcoin/flock/test/functional/feature_flockroot.py
 ```
 
-Pass `--flockroot-spends=1900 --shrincs-workers=16`, together with the CLI,
-SHRINCS Python directory, Core test configuration, and artifact directory
-arguments. Set `FLOCKROOT_SPILL_DIR` to a filesystem with enough free space.
+It can still use the Python implementation for cross-checking, but it is not
+used for block-scale key generation, signing, or benchmarking. Set
+`FLOCKROOT_SPILL_DIR` to a filesystem with at least 300 GiB free for the
+9,500-spend run.
