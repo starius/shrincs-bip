@@ -377,7 +377,7 @@ fn build_stateful_trace_inner(
     grind_rest.extend(builder.constants(&adrs[0..10]));
     grind_rest.extend(message_digest.clone());
     grind_rest.extend(builder.constants(&[0u8; 4]));
-    grind_rest.extend(builder.constants(&parsed.counter.to_be_bytes()));
+    grind_rest.extend(builder.private(&parsed.counter.to_be_bytes()));
     let grind_digest = builder.hash_from_state(prefix_state.clone(), grind_rest, 64);
     builder.bind_output(&grind_digest[0..16], &metadata.grind_digest);
 

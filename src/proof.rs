@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v1";
+const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchStatement {
@@ -75,15 +75,15 @@ enum BatchMode {
 impl BatchMode {
     fn version(self) -> u8 {
         match self {
-            Self::PublicKey => 0,
-            Self::CommittedKey => 4,
+            Self::PublicKey => 1,
+            Self::CommittedKey => 5,
         }
     }
 
     fn transcript_label(self) -> &'static [u8] {
         match self {
-            Self::PublicKey => b"flockroot-public-keys-v0",
-            Self::CommittedKey => b"flockroot-committed-keys-v2",
+            Self::PublicKey => b"flockroot-public-keys-v1",
+            Self::CommittedKey => b"flockroot-committed-keys-v3",
         }
     }
 }
@@ -161,7 +161,7 @@ mod compact_metadata {
             .try_into()
             .map_err(serde::ser::Error::custom)?;
         let tag_bytes = metadata.len().div_ceil(8);
-        let mut encoded = Vec::with_capacity(3 + tag_bytes + metadata.len() * 20);
+        let mut encoded = Vec::with_capacity(3 + tag_bytes + metadata.len() * 18);
         encoded.push(VERSION);
         encoded.extend_from_slice(&count.to_le_bytes());
         encoded.resize(3 + tag_bytes, 0);
@@ -187,7 +187,6 @@ mod compact_metadata {
                     }
                     encoded.push(item.leaf_depth);
                     encoded.extend_from_slice(&item.leaf_index.to_be_bytes()[8 - index_bytes..]);
-                    encoded.extend_from_slice(&item.counter.to_be_bytes());
                     encoded.extend_from_slice(&item.grind_digest);
                 }
                 SignatureMetadata::Stateless(item) => {
@@ -261,7 +260,7 @@ mod compact_metadata {
                 }
                 let index_bytes = usize::from(leaf_depth).div_ceil(8);
                 let end = cursor
-                    .checked_add(index_bytes + 2 + 16)
+                    .checked_add(index_bytes + 16)
                     .ok_or_else(|| serde::de::Error::custom("compact metadata overflow"))?;
                 if end > encoded.len() {
                     return Err(serde::de::Error::custom("truncated stateful metadata"));
@@ -279,13 +278,11 @@ mod compact_metadata {
                     .copy_from_slice(&encoded[cursor..cursor + index_bytes]);
                 cursor += index_bytes;
                 let leaf_index = u64::from_be_bytes(leaf_index_bytes);
-                let counter = u16::from_be_bytes(encoded[cursor..cursor + 2].try_into().unwrap());
-                cursor += 2;
                 let grind_digest = encoded[cursor..cursor + 16].try_into().unwrap();
                 cursor += 16;
                 metadata.push(SignatureMetadata::Stateful(StatefulMetadata {
                     leaf_index,
-                    counter,
+                    counter: 0,
                     leaf_depth,
                     grind_digest,
                 }));
@@ -432,7 +429,8 @@ fn prove_batch_inner(
             cache_stats.misses.load(Ordering::Relaxed),
         );
     }
-    let (compressions, constraints, metadata) = combine_traces(&traces)?;
+    let (compressions, constraints, mut metadata) = combine_traces(&traces)?;
+    normalize_private_metadata(&mut metadata);
     let compression_count: u32 = compressions
         .len()
         .try_into()
@@ -1029,6 +1027,14 @@ fn combine_traces(
     Ok((compressions, constraints, metadata))
 }
 
+fn normalize_private_metadata(metadata: &mut [SignatureMetadata]) {
+    for item in metadata {
+        if let SignatureMetadata::Stateful(item) = item {
+            item.counter = 0;
+        }
+    }
+}
+
 fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstraint {
     let shift = |mut position: crate::trace::BridgePosition| {
         position.compression += offset;
@@ -1068,7 +1074,6 @@ fn bind_public_batch(
             SignatureMetadata::Stateful(metadata) => {
                 challenger.observe_bytes(&[0]);
                 challenger.observe_bytes(&metadata.leaf_index.to_be_bytes());
-                challenger.observe_bytes(&metadata.counter.to_be_bytes());
                 challenger.observe_bytes(&[metadata.leaf_depth]);
                 challenger.observe_bytes(&metadata.grind_digest);
             }
