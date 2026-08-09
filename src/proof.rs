@@ -1,6 +1,7 @@
 use crate::bridge::BridgeSetup;
 use crate::shrincs::{
-    STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
+    HASH_SIZE, SPHX_LAYER_COUNT, STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata,
+    StatefulSignature,
 };
 use crate::spill::{SpilledBytes, SpilledF128, SpilledProverData, SpilledWitness};
 use crate::trace::{
@@ -144,11 +145,26 @@ pub struct BatchProof {
     pub pcs_open: BatchOpeningProofLigerito,
 }
 
+impl BatchProof {
+    pub fn metadata_wire_size(&self) -> usize {
+        let tag_bytes = self.metadata.len().div_ceil(8);
+        let payload = self
+            .metadata
+            .iter()
+            .map(|item| match item {
+                SignatureMetadata::Stateful(item) => {
+                    1 + usize::from(item.leaf_depth).div_ceil(8) + 16
+                }
+                SignatureMetadata::Stateless(_) => 32 + SPHX_LAYER_COUNT * HASH_SIZE,
+            })
+            .sum::<usize>();
+        8 + 3 + tag_bytes + payload
+    }
+}
+
 mod compact_metadata {
     use super::*;
-    use crate::shrincs::{
-        FXMSS_HEIGHT, HASH_SIZE, SPHX_LAYER_COUNT, StatefulMetadata, StatelessMetadata,
-    };
+    use crate::shrincs::{FXMSS_HEIGHT, StatefulMetadata, StatelessMetadata};
     use serde::{Deserialize, Deserializer, Serializer};
 
     const VERSION: u8 = 0;

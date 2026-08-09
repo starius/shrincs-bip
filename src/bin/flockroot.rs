@@ -210,39 +210,26 @@ fn main() -> Result<()> {
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
-            println!("block_total={}", bytes.len());
-            println!("authorizations={}", encoded_size(&proof.authorizations)?);
-            println!("batches={}", proof.shrincs_proofs.len());
-            println!(
-                "metadata={}",
-                proof
-                    .shrincs_proofs
-                    .iter()
-                    .map(|proof| encoded_size(&proof.metadata))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .sum::<usize>()
-            );
-            println!(
-                "commitment={}",
-                proof
-                    .shrincs_proofs
-                    .iter()
-                    .map(|proof| encoded_size(&proof.commitment))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .sum::<usize>()
-            );
-            println!(
-                "zerocheck={}",
-                proof
-                    .shrincs_proofs
-                    .iter()
-                    .map(|proof| encoded_size(&proof.zerocheck))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .sum::<usize>()
-            );
+            let authorizations = proof.authorizations_wire_size();
+            let metadata = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| proof.metadata_wire_size())
+                .sum::<usize>();
+            let commitment = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| encoded_size(&proof.commitment))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum::<usize>();
+            let zerocheck = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| encoded_size(&proof.zerocheck))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum::<usize>();
             macro_rules! sum_size {
                 ($field:ident) => {
                     proof
@@ -254,9 +241,22 @@ fn main() -> Result<()> {
                         .sum::<usize>()
                 };
             }
-            println!("lincheck={}", sum_size!(lincheck));
-            println!("wiring={}", sum_size!(wiring));
-            println!("pcs_open={}", sum_size!(pcs_open));
+            let lincheck = sum_size!(lincheck);
+            let wiring = sum_size!(wiring);
+            let pcs_open = sum_size!(pcs_open);
+            let components =
+                authorizations + metadata + commitment + zerocheck + lincheck + wiring + pcs_open;
+
+            println!("block_total={}", bytes.len());
+            println!("authorizations={authorizations}");
+            println!("batches={}", proof.shrincs_proofs.len());
+            println!("metadata={metadata}");
+            println!("commitment={commitment}");
+            println!("zerocheck={zerocheck}");
+            println!("lincheck={lincheck}");
+            println!("wiring={wiring}");
+            println!("pcs_open={pcs_open}");
+            println!("framing={}", bytes.len() - components);
             println!(
                 "compression_count={}",
                 proof

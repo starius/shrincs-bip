@@ -51,6 +51,17 @@ pub struct FlockrootBlockProof {
     pub shrincs_proofs: Vec<BatchProof>,
 }
 
+impl FlockrootBlockProof {
+    pub fn authorizations_wire_size(&self) -> usize {
+        let bit_count = self
+            .authorizations
+            .iter()
+            .map(|authorization| authorization.tap_path_order.len())
+            .sum::<usize>();
+        8 + 3 + self.authorizations.len() + bit_count.div_ceil(8)
+    }
+}
+
 mod compact_authorizations {
     use super::PublicAuthorization;
     use serde::{Deserialize, Deserializer, Serializer};
