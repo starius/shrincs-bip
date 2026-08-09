@@ -2,6 +2,7 @@ use crate::bridge::BridgeSetup;
 use crate::shrincs::{
     STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata, StatefulSignature,
 };
+use crate::spill::{SpilledBytes, SpilledF128, SpilledProverData, SpilledWitness};
 use crate::trace::{
     CommittedTaprootOpening, TraceResult, WiringConstraint, build_stateful_committed_trace,
     build_stateful_trace, build_stateless_committed_trace, build_stateless_trace,
@@ -9,13 +10,15 @@ use crate::trace::{
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_core::field::F128;
-use flock_core::lincheck::{LincheckProof, build_eq_table};
+use flock_core::lincheck::LincheckProof;
 use flock_core::pcs::ligerito::LigeritoProfile;
 use flock_core::pcs::{
-    BatchOpeningProofLigerito, Commitment, DirectEqInd, PackedDirectClaim, PackedDirectClaimRef,
+    self, BatchOpeningProofLigerito, Commitment, DirectEqInd, PackedDirectClaim,
+    PackedDirectClaimRef, ProverData,
 };
 use flock_core::zerocheck::ZerocheckProof;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v1";
 
@@ -104,6 +107,16 @@ pub struct WiringProof {
 struct SparseWeights {
     len: usize,
     entries: Vec<(usize, F128)>,
+}
+
+enum RetainedPcs {
+    Memory(ProverData),
+    Spilled(SpilledProverData),
+}
+
+enum RetainedWitness {
+    Memory(Vec<F128>),
+    Spilled(SpilledWitness),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,66 +255,167 @@ fn prove_batch_inner(
         .try_into()
         .context("too many SHA-256 compressions")?;
     let setup = BridgeSetup::with_profile(compressions.len(), profile);
-    let (z_packed, a_packed, b_packed, z_lincheck) = setup.build_witness_ab(&compressions);
-    debug_assert!(
-        setup.r1cs.satisfies_packed(&z_packed),
-        "generated bridge witness does not satisfy R1CS"
-    );
+    let spill_dir = std::env::var_os("FLOCKROOT_SPILL_DIR").map(PathBuf::from);
 
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
     let public = inputs.iter().map(|input| input.public).collect::<Vec<_>>();
     bind_public_batch(&mut challenger, &public, &metadata, mode);
 
-    let core = flock_prover::prover::prove_fast_core(
-        &setup.r1cs,
-        &setup.pcs_params,
-        z_packed,
-        a_packed,
-        b_packed,
-        z_lincheck,
-        setup.r1cs.csc_lincheck_circuit(),
-        &mut challenger,
-    );
+    let (commitment, checks, retained_pcs, mut retained_witness) = if let Some(directory) =
+        spill_dir.as_deref()
+    {
+        let z_packed = setup.build_z_packed(&compressions);
+        debug_assert!(
+            setup.r1cs.satisfies_packed(&z_packed),
+            "generated bridge witness does not satisfy R1CS"
+        );
+        let (commitment, prover_data) = pcs::commit(&z_packed, &setup.pcs_params);
+        let retained_pcs = RetainedPcs::Spilled(SpilledProverData::write(directory, prover_data)?);
+        let retained_witness = SpilledWitness::write(directory, &z_packed)?;
+        drop(z_packed);
+
+        let a_packed = setup.build_a_packed(&compressions);
+        let spilled_a = SpilledF128::write(directory, "flock-a-", &a_packed)?;
+        drop(a_packed);
+        let b_packed = setup.build_b_packed(&compressions);
+        let spilled_b = SpilledF128::write(directory, "flock-b-", &b_packed)?;
+        drop(b_packed);
+        let z_lincheck = {
+            let mapped_z = retained_witness.map()?;
+            setup.build_lincheck(mapped_z.as_slice())
+        };
+        let spilled_lincheck = SpilledBytes::write(directory, "flock-lincheck-", &z_lincheck)?;
+        drop(z_lincheck);
+
+        let mapped_z = retained_witness.map()?;
+        let mapped_a = spilled_a.map()?;
+        let mapped_b = spilled_b.map()?;
+        let mapped_lincheck = spilled_lincheck.map()?;
+        let checks = flock_prover::prover::prove_fast_checks_after_commit_borrowed(
+            &setup.r1cs,
+            &commitment,
+            mapped_z.as_slice(),
+            mapped_a.as_slice(),
+            mapped_b.as_slice(),
+            mapped_lincheck.as_slice(),
+            setup.r1cs.csc_lincheck_circuit(),
+            &mut challenger,
+        );
+        drop((mapped_z, mapped_a, mapped_b, mapped_lincheck));
+        drop((spilled_a, spilled_b, spilled_lincheck));
+        flock_core::scratch::clear();
+        (
+            commitment,
+            checks,
+            retained_pcs,
+            RetainedWitness::Spilled(retained_witness),
+        )
+    } else {
+        let (z_packed, a_packed, b_packed, z_lincheck) = setup.build_witness_ab(&compressions);
+        debug_assert!(
+            setup.r1cs.satisfies_packed(&z_packed),
+            "generated bridge witness does not satisfy R1CS"
+        );
+        let (commitment, prover_data) = pcs::commit(&z_packed, &setup.pcs_params);
+        let owned_checks = flock_prover::prover::prove_fast_checks_after_commit(
+            &setup.r1cs,
+            &commitment,
+            z_packed,
+            a_packed,
+            b_packed,
+            z_lincheck,
+            setup.r1cs.csc_lincheck_circuit(),
+            &mut challenger,
+        );
+        let flock_prover::prover::ProveChecks {
+            zc_proof,
+            lc_proof,
+            ab,
+            c,
+            z_packed,
+            s_hat_v_ab,
+            s_hat_v_c,
+        } = owned_checks;
+        (
+            commitment,
+            flock_prover::prover::ProveCheckArtifacts {
+                zc_proof,
+                lc_proof,
+                ab,
+                c,
+                s_hat_v_ab,
+                s_hat_v_c,
+            },
+            RetainedPcs::Memory(prover_data),
+            RetainedWitness::Memory(z_packed),
+        )
+    };
 
     challenger.observe_label(b"flockroot-wiring-v0");
     let rho = challenger.sample_f128();
-    let (weights, target) = build_wiring_weights(core.z_packed.len(), &constraints, rho)?;
-    let (wiring, wiring_point) =
-        prove_wiring(weights, core.z_packed.clone(), target, &mut challenger);
-    let wiring_eq = build_eq_table(&wiring_point);
+    let witness_len = setup.slots * crate::trace::BRIDGE_BLOCK_WORDS;
+    let (weights, target) = build_wiring_weights(witness_len, &constraints, rho)?;
+    let wiring_witness = match &mut retained_witness {
+        RetainedWitness::Memory(witness) => std::mem::take(witness),
+        RetainedWitness::Spilled(witness) => witness.load()?,
+    };
+    let (wiring, wiring_point) = prove_wiring(weights, wiring_witness, target, &mut challenger);
     let wiring_claim = PackedDirectClaim {
-        point: wiring_point,
+        point: wiring_point.clone(),
         value: wiring.z_at_point,
-        eq_ind: DirectEqInd::Dense(wiring_eq),
+        eq_ind: DirectEqInd::EqPoint(wiring_point),
+    };
+    let opening_witness = match &retained_witness {
+        RetainedWitness::Memory(_) => setup.build_z_packed(&compressions),
+        RetainedWitness::Spilled(witness) => witness.load()?,
     };
 
     let lig_config = setup
         .pcs_params
         .ligerito_prover_config()
         .map_err(|error| anyhow::anyhow!("missing Ligerito prover configuration: {error}"))?;
-    let ab_outer = quirky_outer(&core.ab.point);
-    let c_outer = quirky_outer(&core.c.point);
-    let pre_ab = core.s_hat_v_ab.as_deref();
-    let pre_c = Some(core.s_hat_v_c.as_slice());
-    let pcs_open = flock_core::pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
-        core.z_packed,
-        &core.prover_data,
-        &core.commitment,
-        &[ab_outer.as_slice(), c_outer.as_slice()],
-        &[pre_ab, pre_c],
-        std::slice::from_ref(&wiring_claim),
-        &setup.r1cs.padding_spec(),
-        &lig_config,
-        &mut challenger,
-    );
+    let ab_outer = quirky_outer(&checks.ab.point);
+    let c_outer = quirky_outer(&checks.c.point);
+    let pre_ab = checks.s_hat_v_ab.as_deref();
+    let pre_c = Some(checks.s_hat_v_c.as_slice());
+    let pcs_open = match retained_pcs {
+        RetainedPcs::Memory(prover_data) => {
+            flock_core::pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
+                opening_witness,
+                &prover_data,
+                &commitment,
+                &[ab_outer.as_slice(), c_outer.as_slice()],
+                &[pre_ab, pre_c],
+                std::slice::from_ref(&wiring_claim),
+                &setup.r1cs.padding_spec(),
+                &lig_config,
+                &mut challenger,
+            )
+        }
+        RetainedPcs::Spilled(prover_data) => {
+            let mapped = prover_data.map()?;
+            flock_core::pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v_from_parts(
+                opening_witness,
+                mapped.codeword(),
+                mapped.merkle_tree(),
+                &commitment,
+                &[ab_outer.as_slice(), c_outer.as_slice()],
+                &[pre_ab, pre_c],
+                std::slice::from_ref(&wiring_claim),
+                &setup.r1cs.padding_spec(),
+                &lig_config,
+                &mut challenger,
+            )
+        }
+    };
 
     Ok(BatchProof {
         version: mode.version(),
         metadata,
         compression_count,
-        commitment: core.commitment,
-        zerocheck: core.zc_proof,
-        lincheck: core.lc_proof,
+        commitment,
+        zerocheck: checks.zc_proof,
+        lincheck: checks.lc_proof,
         wiring,
         pcs_open,
     })

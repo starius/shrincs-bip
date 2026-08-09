@@ -10,6 +10,7 @@ use flock_core::pcs::PcsParams;
 use flock_core::pcs::ligerito::LigeritoProfile;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use flock_prover::r1cs_hashes::sha2;
+use rayon::prelude::*;
 
 #[derive(Debug)]
 pub struct BridgeSetup {
@@ -48,33 +49,144 @@ impl BridgeSetup {
         compressions: &[Compression],
     ) -> (Vec<F128>, Vec<F128>, Vec<F128>, Vec<u8>) {
         assert!(compressions.len() <= self.slots);
-        let n_blocks_log = self.slots.trailing_zeros() as usize;
-        let (base_z, base_a, base_b, _) =
-            sha2::generate_witness_with_ab_packed_and_lincheck(compressions, n_blocks_log);
-        let words_per_base_block = sha2::K / 128;
-        let mut z = vec![F128::ZERO; self.slots * BRIDGE_BLOCK_WORDS];
-        let mut a = vec![F128::ZERO; z.len()];
-        let mut b = vec![F128::ZERO; z.len()];
+        let total_words = self.slots * BRIDGE_BLOCK_WORDS;
+        let mut z = flock_core::scratch::take_f128(total_words);
+        let mut a = flock_core::scratch::take_f128(total_words);
+        let mut b = flock_core::scratch::take_f128(total_words);
         let padding = ([0u32; 8], [0u32; 16]);
-        for slot in 0..self.slots {
-            let base_start = slot * words_per_base_block;
-            let bridge_start = slot * BRIDGE_BLOCK_WORDS;
-            z[bridge_start..bridge_start + words_per_base_block]
-                .copy_from_slice(&base_z[base_start..base_start + words_per_base_block]);
-            a[bridge_start..bridge_start + words_per_base_block]
-                .copy_from_slice(&base_a[base_start..base_start + words_per_base_block]);
-            b[bridge_start..bridge_start + words_per_base_block]
-                .copy_from_slice(&base_b[base_start..base_start + words_per_base_block]);
-            fill_byte_bridges_packed(
-                &mut z[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
-                &mut a[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
-                &mut b[bridge_start..bridge_start + BRIDGE_BLOCK_WORDS],
-                compressions.get(slot).unwrap_or(&padding),
-            );
-        }
+        z.par_chunks_mut(8 * BRIDGE_BLOCK_WORDS)
+            .zip(a.par_chunks_mut(8 * BRIDGE_BLOCK_WORDS))
+            .zip(b.par_chunks_mut(8 * BRIDGE_BLOCK_WORDS))
+            .enumerate()
+            .for_each(|(group, ((z_group, a_group), b_group))| {
+                zero_f128(z_group);
+                zero_f128(a_group);
+                zero_f128(b_group);
+                for offset in 0..8 {
+                    let slot = 8 * group + offset;
+                    let compression = compressions.get(slot).unwrap_or(&padding);
+                    let start = offset * BRIDGE_BLOCK_WORDS;
+                    fill_bridge_block(
+                        &mut z_group[start..start + BRIDGE_BLOCK_WORDS],
+                        &mut a_group[start..start + BRIDGE_BLOCK_WORDS],
+                        &mut b_group[start..start + BRIDGE_BLOCK_WORDS],
+                        compression,
+                    );
+                }
+            });
         let z_lincheck = pack_z_lincheck_from_packed(&z, self.r1cs.m, self.r1cs.k_log);
         (z, a, b, z_lincheck)
     }
+
+    pub fn build_z_packed(&self, compressions: &[Compression]) -> Vec<F128> {
+        assert!(compressions.len() <= self.slots);
+        let mut z = flock_core::scratch::take_f128(self.slots * BRIDGE_BLOCK_WORDS);
+        let padding = ([0u32; 8], [0u32; 16]);
+        z.par_chunks_mut(8 * BRIDGE_BLOCK_WORDS)
+            .enumerate()
+            .for_each(|(group, z_group)| {
+                zero_f128(z_group);
+                let mut a_scratch = [0u64; sha2::K / 64];
+                let mut b_scratch = [0u64; sha2::K / 64];
+                for offset in 0..8 {
+                    let slot = 8 * group + offset;
+                    let compression = compressions.get(slot).unwrap_or(&padding);
+                    let start = offset * BRIDGE_BLOCK_WORDS;
+                    let z_block = f128_as_u64_mut(&mut z_group[start..start + BRIDGE_BLOCK_WORDS]);
+                    a_scratch.fill(0);
+                    b_scratch.fill(0);
+                    sha2::build_block_ab_packed_into(
+                        &compression.0,
+                        &compression.1,
+                        &mut z_block[..sha2::K / 64],
+                        &mut a_scratch,
+                        &mut b_scratch,
+                    );
+                    fill_bridge_z_u64(z_block, compression);
+                }
+            });
+        z
+    }
+
+    pub fn build_ab_and_lincheck(
+        &self,
+        compressions: &[Compression],
+        z: &[F128],
+    ) -> (Vec<F128>, Vec<F128>, Vec<u8>) {
+        let a = self.build_a_packed(compressions);
+        let b = self.build_b_packed(compressions);
+        let z_lincheck = self.build_lincheck(z);
+        (a, b, z_lincheck)
+    }
+
+    pub fn build_a_packed(&self, compressions: &[Compression]) -> Vec<F128> {
+        self.build_constraint_packed(compressions, ConstraintSide::A)
+    }
+
+    pub fn build_b_packed(&self, compressions: &[Compression]) -> Vec<F128> {
+        self.build_constraint_packed(compressions, ConstraintSide::B)
+    }
+
+    pub fn build_lincheck(&self, z: &[F128]) -> Vec<u8> {
+        assert_eq!(z.len(), self.slots * BRIDGE_BLOCK_WORDS);
+        pack_z_lincheck_from_packed(z, self.r1cs.m, self.r1cs.k_log)
+    }
+
+    fn build_constraint_packed(
+        &self,
+        compressions: &[Compression],
+        side: ConstraintSide,
+    ) -> Vec<F128> {
+        assert!(compressions.len() <= self.slots);
+        let mut output = flock_core::scratch::take_f128(self.slots * BRIDGE_BLOCK_WORDS);
+        let padding = ([0u32; 8], [0u32; 16]);
+        output
+            .par_chunks_mut(8 * BRIDGE_BLOCK_WORDS)
+            .enumerate()
+            .for_each(|(group, output_group)| {
+                zero_f128(output_group);
+                let mut z_scratch = [0u64; sha2::K / 64];
+                let mut other_scratch = [0u64; 2 * BRIDGE_BLOCK_WORDS];
+                for offset in 0..8 {
+                    let slot = 8 * group + offset;
+                    let compression = compressions.get(slot).unwrap_or(&padding);
+                    let start = offset * BRIDGE_BLOCK_WORDS;
+                    let output_block =
+                        f128_as_u64_mut(&mut output_group[start..start + BRIDGE_BLOCK_WORDS]);
+                    z_scratch.fill(0);
+                    other_scratch.fill(0);
+                    match side {
+                        ConstraintSide::A => {
+                            sha2::build_block_ab_packed_into(
+                                &compression.0,
+                                &compression.1,
+                                &mut z_scratch,
+                                &mut output_block[..sha2::K / 64],
+                                &mut other_scratch[..sha2::K / 64],
+                            );
+                            fill_bridge_ab_u64(output_block, &mut other_scratch, compression);
+                        }
+                        ConstraintSide::B => {
+                            sha2::build_block_ab_packed_into(
+                                &compression.0,
+                                &compression.1,
+                                &mut z_scratch,
+                                &mut other_scratch[..sha2::K / 64],
+                                &mut output_block[..sha2::K / 64],
+                            );
+                            fill_bridge_ab_u64(&mut other_scratch, output_block, compression);
+                        }
+                    }
+                }
+            });
+        output
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConstraintSide {
+    A,
+    B,
 }
 
 pub fn build_bridge_r1cs(n_blocks_log: usize) -> BlockR1cs {
@@ -153,43 +265,71 @@ fn add_byte_bridge(
     // The remaining 120 bits have empty A/B rows, so C = I forces them to zero.
 }
 
-fn fill_byte_bridges_packed(
-    z: &mut [F128],
-    a: &mut [F128],
-    b: &mut [F128],
-    compression: &Compression,
-) {
+fn fill_bridge_block(z: &mut [F128], a: &mut [F128], b: &mut [F128], compression: &Compression) {
+    let z = f128_as_u64_mut(z);
+    let a = f128_as_u64_mut(a);
+    let b = f128_as_u64_mut(b);
+    sha2::build_block_ab_packed_into(
+        &compression.0,
+        &compression.1,
+        &mut z[..sha2::K / 64],
+        &mut a[..sha2::K / 64],
+        &mut b[..sha2::K / 64],
+    );
+    fill_bridge_z_u64(z, compression);
+    fill_bridge_ab_u64(a, b, compression);
+}
+
+fn fill_bridge_z_u64(z: &mut [u64], compression: &Compression) {
     for byte in 0..64 {
         let value = word_byte(&compression.1, byte);
-        set_bridge_byte_packed(z, a, b, MESSAGE_BRIDGE_WORD_BASE + byte, value);
+        set_bridge_word_u64(z, MESSAGE_BRIDGE_WORD_BASE + byte, value);
     }
     let output = sha2::sha256_compress(&compression.0, &compression.1);
     for byte in 0..32 {
-        set_bridge_byte_packed(
+        set_bridge_word_u64(
             z,
-            a,
-            b,
             HIN_BRIDGE_WORD_BASE + byte,
             word_byte(&compression.0, byte),
         );
-        set_bridge_byte_packed(
-            z,
-            a,
-            b,
-            HOUT_BRIDGE_WORD_BASE + byte,
-            word_byte(&output, byte),
-        );
+        set_bridge_word_u64(z, HOUT_BRIDGE_WORD_BASE + byte, word_byte(&output, byte));
     }
 }
 
-fn set_bridge_byte_packed(z: &mut [F128], a: &mut [F128], b: &mut [F128], word: usize, value: u8) {
-    let value = F128 {
-        lo: u64::from(value),
-        hi: 0,
-    };
-    z[word] = value;
-    a[word] = value;
-    b[word] = F128 { lo: 0xff, hi: 0 };
+fn fill_bridge_ab_u64(a: &mut [u64], b: &mut [u64], compression: &Compression) {
+    for byte in 0..64 {
+        set_bridge_word_u64(
+            a,
+            MESSAGE_BRIDGE_WORD_BASE + byte,
+            word_byte(&compression.1, byte),
+        );
+        set_bridge_word_u64(b, MESSAGE_BRIDGE_WORD_BASE + byte, 0xff);
+    }
+    let output = sha2::sha256_compress(&compression.0, &compression.1);
+    for byte in 0..32 {
+        set_bridge_word_u64(
+            a,
+            HIN_BRIDGE_WORD_BASE + byte,
+            word_byte(&compression.0, byte),
+        );
+        set_bridge_word_u64(b, HIN_BRIDGE_WORD_BASE + byte, 0xff);
+        set_bridge_word_u64(a, HOUT_BRIDGE_WORD_BASE + byte, word_byte(&output, byte));
+        set_bridge_word_u64(b, HOUT_BRIDGE_WORD_BASE + byte, 0xff);
+    }
+}
+
+fn set_bridge_word_u64(words: &mut [u64], word: usize, value: u8) {
+    words[2 * word] = u64::from(value);
+}
+
+fn f128_as_u64_mut(words: &mut [F128]) -> &mut [u64] {
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len() * 2) }
+}
+
+fn zero_f128(words: &mut [F128]) {
+    unsafe {
+        std::ptr::write_bytes(words.as_mut_ptr(), 0, words.len());
+    }
 }
 
 fn sha_message_bit(byte: usize, bit: usize) -> usize {
@@ -225,5 +365,25 @@ mod tests {
         assert!(setup.r1cs.satisfies_packed(&witness));
         assert_eq!(setup.r1cs.apply_a_packed(&witness), a);
         assert_eq!(setup.r1cs.apply_b_packed(&witness), b);
+    }
+
+    #[test]
+    fn separate_constraint_builders_match_combined_builder() {
+        let setup = BridgeSetup::new(8);
+        let compressions: [Compression; 8] = std::array::from_fn(|slot| {
+            let mut state = [0u32; 8];
+            let mut block = [0u32; 16];
+            for (index, word) in state.iter_mut().enumerate() {
+                *word = (slot * 8 + index) as u32;
+            }
+            for (index, word) in block.iter_mut().enumerate() {
+                *word = (slot * 16 + index + 64) as u32;
+            }
+            (state, block)
+        });
+        let (_, expected_a, expected_b, _) = setup.build_witness_ab(&compressions);
+
+        assert_eq!(setup.build_a_packed(&compressions), expected_a);
+        assert_eq!(setup.build_b_packed(&compressions), expected_b);
     }
 }

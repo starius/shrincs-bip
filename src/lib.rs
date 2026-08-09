@@ -6,6 +6,7 @@ pub mod proof;
 pub mod protocol;
 pub mod recoverable;
 pub mod shrincs;
+mod spill;
 pub mod trace;
 pub mod wire;
 
