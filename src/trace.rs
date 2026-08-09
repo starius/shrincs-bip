@@ -52,7 +52,7 @@ pub enum WiringConstraint {
     Constant(BridgePosition, u8),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceResult {
     pub compressions: Vec<Compression>,
     pub constraints: Vec<WiringConstraint>,

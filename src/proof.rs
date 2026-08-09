@@ -17,8 +17,12 @@ use flock_core::pcs::{
     PackedDirectClaimRef, ProverData,
 };
 use flock_core::zerocheck::ZerocheckProof;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v1";
 
@@ -95,6 +99,12 @@ struct BatchProverInput<'a> {
     private_opening: Option<CommittedPrivateInput<'a>>,
     public_key: &'a ShrincsPublicKey,
     signature: &'a StatefulSignature,
+}
+
+#[derive(Default)]
+struct TraceCacheStats {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,58 +207,25 @@ fn prove_batch_inner(
     profile: LigeritoProfile,
 ) -> Result<BatchProof> {
     ensure!(!inputs.is_empty(), "empty SHRINCS batch");
+    let trace_started = Instant::now();
+    let trace_cache = std::env::var_os("FLOCKROOT_TRACE_CACHE_DIR").map(PathBuf::from);
+    if let Some(directory) = trace_cache.as_deref() {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("create trace cache {}", directory.display()))?;
+    }
+    let cache_stats = TraceCacheStats::default();
     let traces = inputs
-        .iter()
-        .map(|input| {
-            let stateless = input.signature.bytes.len() == STATELESS_SIGNATURE_SIZE;
-            match (
-                input.public.taproot_opening,
-                input.private_opening,
-                stateless,
-            ) {
-                (Some(public), Some(private), true) => build_stateless_committed_trace(
-                    input.public_key,
-                    CommittedTaprootOpening {
-                        internal_key: public.internal_key,
-                        tap_tweak: public.tap_tweak,
-                        tap_path: private.tap_path,
-                        tap_path_order: public.tap_path_order,
-                        bind_tap_tweak: true,
-                    },
-                    input.public.message,
-                    Some(input.signature),
-                    None,
-                ),
-                (Some(public), Some(private), false) => build_stateful_committed_trace(
-                    input.public_key,
-                    CommittedTaprootOpening {
-                        internal_key: public.internal_key,
-                        tap_tweak: public.tap_tweak,
-                        tap_path: private.tap_path,
-                        tap_path_order: public.tap_path_order,
-                        bind_tap_tweak: true,
-                    },
-                    input.public.message,
-                    Some(input.signature),
-                    None,
-                ),
-                (None, None, true) => build_stateless_trace(
-                    input.public_key,
-                    input.public.message,
-                    Some(input.signature),
-                    None,
-                ),
-                (None, None, false) => build_stateful_trace(
-                    input.public_key,
-                    input.public.message,
-                    Some(input.signature),
-                    None,
-                ),
-                _ => unreachable!("committed-key public and private inputs must be paired"),
-            }
-        })
-        .map(|trace| trace.context("build stateful SHRINCS trace"))
+        .par_iter()
+        .map(|input| load_or_build_trace(input, trace_cache.as_deref(), &cache_stats))
         .collect::<Result<Vec<_>>>()?;
+    if trace_cache.is_some() || std::env::var_os("FLOCKROOT_TIMING").is_some() {
+        eprintln!(
+            "flockroot trace preparation: {:.3}s, {} cache hits, {} cache misses",
+            trace_started.elapsed().as_secs_f64(),
+            cache_stats.hits.load(Ordering::Relaxed),
+            cache_stats.misses.load(Ordering::Relaxed),
+        );
+    }
     let (compressions, constraints, metadata) = combine_traces(&traces)?;
     let compression_count: u32 = compressions
         .len()
@@ -269,10 +246,13 @@ fn prove_batch_inner(
             setup.r1cs.satisfies_packed(&z_packed),
             "generated bridge witness does not satisfy R1CS"
         );
-        let (commitment, prover_data) = pcs::commit(&z_packed, &setup.pcs_params);
-        let retained_pcs = RetainedPcs::Spilled(SpilledProverData::write(directory, prover_data)?);
         let retained_witness = SpilledWitness::write(directory, &z_packed)?;
         drop(z_packed);
+        let (commitment, prover_data) = {
+            let mapped_z = retained_witness.map()?;
+            pcs::commit(mapped_z.as_slice(), &setup.pcs_params)
+        };
+        let retained_pcs = RetainedPcs::Spilled(SpilledProverData::write(directory, prover_data)?);
 
         let a_packed = setup.build_a_packed(&compressions);
         let spilled_a = SpilledF128::write(directory, "flock-a-", &a_packed)?;
@@ -369,7 +349,6 @@ fn prove_batch_inner(
         RetainedWitness::Memory(_) => setup.build_z_packed(&compressions),
         RetainedWitness::Spilled(witness) => witness.load()?,
     };
-
     let lig_config = setup
         .pcs_params
         .ligerito_prover_config()
@@ -419,6 +398,113 @@ fn prove_batch_inner(
         wiring,
         pcs_open,
     })
+}
+
+fn load_or_build_trace(
+    input: &BatchProverInput<'_>,
+    cache_dir: Option<&Path>,
+    stats: &TraceCacheStats,
+) -> Result<TraceResult> {
+    let cache_path = cache_dir
+        .map(|directory| directory.join(format!("{}.trace", hex::encode(trace_cache_key(input)))));
+    if let Some(path) = cache_path.as_deref()
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(trace) = bincode::deserialize(&bytes)
+    {
+        stats.hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(trace);
+    }
+
+    let trace = build_trace(input).context("build SHRINCS trace")?;
+    stats.misses.fetch_add(1, Ordering::Relaxed);
+    if let Some(path) = cache_path {
+        let encoded = bincode::serialize(&trace).context("encode cached SHRINCS trace")?;
+        static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("tmp-{}-{id}", std::process::id()));
+        std::fs::write(&temporary, encoded)
+            .with_context(|| format!("write trace cache entry {}", temporary.display()))?;
+        std::fs::rename(&temporary, &path)
+            .with_context(|| format!("install trace cache entry {}", path.display()))?;
+    }
+    Ok(trace)
+}
+
+fn build_trace(input: &BatchProverInput<'_>) -> Result<TraceResult, crate::shrincs::ShrincsError> {
+    let stateless = input.signature.bytes.len() == STATELESS_SIGNATURE_SIZE;
+    match (
+        input.public.taproot_opening,
+        input.private_opening,
+        stateless,
+    ) {
+        (Some(public), Some(private), true) => build_stateless_committed_trace(
+            input.public_key,
+            CommittedTaprootOpening {
+                internal_key: public.internal_key,
+                tap_tweak: public.tap_tweak,
+                tap_path: private.tap_path,
+                tap_path_order: public.tap_path_order,
+                bind_tap_tweak: true,
+            },
+            input.public.message,
+            Some(input.signature),
+            None,
+        ),
+        (Some(public), Some(private), false) => build_stateful_committed_trace(
+            input.public_key,
+            CommittedTaprootOpening {
+                internal_key: public.internal_key,
+                tap_tweak: public.tap_tweak,
+                tap_path: private.tap_path,
+                tap_path_order: public.tap_path_order,
+                bind_tap_tweak: true,
+            },
+            input.public.message,
+            Some(input.signature),
+            None,
+        ),
+        (None, None, true) => build_stateless_trace(
+            input.public_key,
+            input.public.message,
+            Some(input.signature),
+            None,
+        ),
+        (None, None, false) => build_stateful_trace(
+            input.public_key,
+            input.public.message,
+            Some(input.signature),
+            None,
+        ),
+        _ => unreachable!("committed-key public and private inputs must be paired"),
+    }
+}
+
+fn trace_cache_key(input: &BatchProverInput<'_>) -> [u8; 32] {
+    fn add(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"flockroot-trace-cache-v1");
+    add(&mut hasher, &input.public_key.to_bytes());
+    add(&mut hasher, input.public.message);
+    add(&mut hasher, &input.signature.bytes);
+    match (input.public.taproot_opening, input.private_opening) {
+        (Some(public), Some(private)) => {
+            hasher.update([1]);
+            add(&mut hasher, public.internal_key);
+            add(&mut hasher, public.tap_tweak);
+            add(&mut hasher, public.tap_path_order);
+            hasher.update((private.tap_path.len() as u64).to_le_bytes());
+            for sibling in private.tap_path {
+                hasher.update(sibling);
+            }
+        }
+        (None, None) => hasher.update([0]),
+        _ => unreachable!("committed-key public and private inputs must be paired"),
+    }
+    hasher.finalize().into()
 }
 
 pub fn verify_batch(statements: &[BatchStatement], proof: &BatchProof) -> Result<()> {
@@ -717,7 +803,7 @@ fn build_wiring_weights(
         }
         coefficient *= rho;
     }
-    raw.sort_unstable_by_key(|entry| entry.0);
+    raw.par_sort_unstable_by_key(|entry| entry.0);
     let mut entries: Vec<(usize, F128)> = Vec::with_capacity(raw.len());
     for (index, value) in raw {
         if let Some((last_index, last_value)) = entries.last_mut()
@@ -748,10 +834,9 @@ fn prove_wiring(
     assert!(weights.len.is_power_of_two());
     let honest = weights
         .entries
-        .iter()
-        .fold(F128::ZERO, |sum, &(index, weight)| {
-            sum + weight * witness[index]
-        });
+        .par_iter()
+        .map(|&(index, weight)| weight * witness[index])
+        .reduce(|| F128::ZERO, |sum, value| sum + value);
     assert_eq!(honest, target, "SHRINCS trace violates a wiring constraint");
 
     let rounds_count = weights.len.trailing_zeros() as usize;
@@ -760,13 +845,16 @@ fn prove_wiring(
     for _ in 0..rounds_count {
         let half = weights.len / 2;
         let pairs = pair_sparse_weights(&weights);
-        let mut q1 = F128::ZERO;
-        let mut qinf = F128::ZERO;
-        for &(index, w0, w1) in &pairs {
-            let (z0, z1) = (witness[index], witness[index + half]);
-            q1 += w1 * z1;
-            qinf += (w1 + w0) * (z1 + z0);
-        }
+        let (q1, qinf) = pairs
+            .par_iter()
+            .map(|&(index, w0, w1)| {
+                let (z0, z1) = (witness[index], witness[index + half]);
+                (w1 * z1, (w1 + w0) * (z1 + z0))
+            })
+            .reduce(
+                || (F128::ZERO, F128::ZERO),
+                |left, right| (left.0 + right.0, left.1 + right.1),
+            );
         challenger.observe_f128(q1);
         challenger.observe_f128(qinf);
         let r = challenger.sample_f128();
@@ -778,11 +866,12 @@ fn prove_wiring(
             })
             .collect();
         weights.len = half;
-        for i in 0..half {
-            let z0 = witness[i];
-            let z1 = witness[i + half];
-            witness[i] = z0 + r * (z1 + z0);
-        }
+        let (low, high) = witness.split_at_mut(half);
+        low.par_iter_mut()
+            .zip(high.par_iter())
+            .for_each(|(z0, z1)| {
+                *z0 += r * (*z1 + *z0);
+            });
         witness.truncate(half);
         rounds.push((q1, qinf));
         sampled.push(r);
