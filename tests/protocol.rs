@@ -133,7 +133,7 @@ fn block_proof_binds_recovered_key_shrincs_and_hidden_taproot_path() {
     assert!(verify_block(&[expected], &changed).is_err());
 
     let mut changed = proof.clone();
-    changed.shrincs_proof.commitment.root[0] ^= 1;
+    changed.shrincs_proofs[0].commitment.root[0] ^= 1;
     assert!(verify_block(&[expected], &changed).is_err());
 
     let mut changed_statement = expected;

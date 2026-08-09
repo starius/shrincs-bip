@@ -1,6 +1,7 @@
 use crate::proof::{
     BatchProof, CommittedKeyPublicStatement, CommittedKeyStatement,
-    prove_committed_key_batch_with_profile, verify_committed_key_batch_with_profile,
+    partition_committed_key_batches, prove_committed_key_batch_with_profile,
+    verify_committed_key_batch_with_profile,
 };
 use crate::recoverable::{
     RecoverablePublicOpening, derive_public_opening, raw_opening_from_signed,
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PQ_LEAF_VERSION: u8 = 0;
+const MAX_COMPRESSIONS_PER_BATCH: usize = 1 << 21;
 pub const BLOCK_PROOF_PROFILE: LigeritoProfile = LigeritoProfile::Slim;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,7 +48,7 @@ pub struct FlockrootBlockProof {
     pub version: u8,
     #[serde(with = "compact_authorizations")]
     pub authorizations: Vec<PublicAuthorization>,
-    pub shrincs_proof: BatchProof,
+    pub shrincs_proofs: Vec<BatchProof>,
 }
 
 mod compact_authorizations {
@@ -184,11 +186,15 @@ pub fn prove_block_with_profile(
             signature: authorization.signature.clone(),
         });
     }
-    let shrincs_proof = prove_committed_key_batch_with_profile(&statements, profile)?;
+    let ranges = partition_committed_key_batches(&statements, MAX_COMPRESSIONS_PER_BATCH)?;
+    let shrincs_proofs = ranges
+        .into_iter()
+        .map(|range| prove_committed_key_batch_with_profile(&statements[range], profile))
+        .collect::<Result<Vec<_>>>()?;
     Ok(FlockrootBlockProof {
-        version: 7,
+        version: 8,
         authorizations: public,
-        shrincs_proof,
+        shrincs_proofs,
     })
 }
 
@@ -201,7 +207,7 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 7, "unsupported Flockroot proof version");
+    ensure!(proof.version == 8, "unsupported Flockroot proof version");
     ensure!(
         expected.len() == proof.authorizations.len(),
         "Flockroot statement count mismatch"
@@ -228,7 +234,27 @@ pub fn verify_block_with_profile(
             message: statement.message.to_vec(),
         });
     }
-    verify_committed_key_batch_with_profile(&statements, &proof.shrincs_proof, profile)
+    ensure!(
+        !proof.shrincs_proofs.is_empty(),
+        "empty Flockroot proof list"
+    );
+    let mut offset = 0usize;
+    for shrincs_proof in &proof.shrincs_proofs {
+        let end = offset
+            .checked_add(shrincs_proof.metadata.len())
+            .context("Flockroot proof statement count overflow")?;
+        ensure!(
+            end <= statements.len(),
+            "too many Flockroot proof statements"
+        );
+        verify_committed_key_batch_with_profile(&statements[offset..end], shrincs_proof, profile)?;
+        offset = end;
+    }
+    ensure!(
+        offset == statements.len(),
+        "missing Flockroot proof statements"
+    );
+    Ok(())
 }
 
 pub fn derive_output_key(internal_key: &[u8; 32], tree_root: &[u8; 32]) -> Result<[u8; 32]> {

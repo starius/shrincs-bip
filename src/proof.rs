@@ -20,6 +20,7 @@ use flock_core::zerocheck::ZerocheckProof;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -355,6 +356,53 @@ pub(crate) fn prove_committed_key_batch_with_profile(
         })
         .collect::<Vec<_>>();
     prove_batch_inner(&inputs, BatchMode::CommittedKey, profile)
+}
+
+pub(crate) fn partition_committed_key_batches(
+    statements: &[CommittedKeyStatement],
+    max_compressions: usize,
+) -> Result<Vec<Range<usize>>> {
+    ensure!(max_compressions != 0, "zero compression batch limit");
+    let counts = statements
+        .par_iter()
+        .map(|statement| {
+            let input = BatchProverInput {
+                public: BatchPublicInput {
+                    public_key: None,
+                    taproot_opening: Some(CommittedPublicInput {
+                        internal_key: &statement.internal_key,
+                        tap_tweak: &statement.tap_tweak,
+                        tap_path_order: &statement.tap_path_order,
+                    }),
+                    message: &statement.message,
+                },
+                private_opening: Some(CommittedPrivateInput {
+                    tap_path: &statement.tap_path,
+                }),
+                public_key: &statement.public_key,
+                signature: &statement.signature,
+            };
+            Ok(build_trace(&input)?.compressions.len())
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut batch_compressions = 0usize;
+    for (index, count) in counts.into_iter().enumerate() {
+        if index != start && batch_compressions + count > max_compressions {
+            ranges.push(start..index);
+            start = index;
+            batch_compressions = 0;
+        }
+        batch_compressions = batch_compressions
+            .checked_add(count)
+            .context("compression count overflow")?;
+    }
+    if start != statements.len() {
+        ranges.push(start..statements.len());
+    }
+    Ok(ranges)
 }
 
 fn prove_batch_inner(

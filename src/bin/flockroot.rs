@@ -210,52 +210,68 @@ fn main() -> Result<()> {
             let bytes =
                 std::fs::read(&proof).with_context(|| format!("read {}", proof.display()))?;
             let proof: FlockrootBlockProof = flockroot_shrincs::wire::decode(&bytes)?;
-            let pcs = &proof.shrincs_proof.pcs_open;
-            let lig = &pcs.ligerito;
             println!("block_total={}", bytes.len());
             println!("authorizations={}", encoded_size(&proof.authorizations)?);
-            println!("metadata={}", encoded_size(&proof.shrincs_proof.metadata)?);
+            println!("batches={}", proof.shrincs_proofs.len());
+            println!(
+                "metadata={}",
+                proof
+                    .shrincs_proofs
+                    .iter()
+                    .map(|proof| encoded_size(&proof.metadata))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .sum::<usize>()
+            );
             println!(
                 "commitment={}",
-                encoded_size(&proof.shrincs_proof.commitment)?
+                proof
+                    .shrincs_proofs
+                    .iter()
+                    .map(|proof| encoded_size(&proof.commitment))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .sum::<usize>()
             );
             println!(
                 "zerocheck={}",
-                encoded_size(&proof.shrincs_proof.zerocheck)?
+                proof
+                    .shrincs_proofs
+                    .iter()
+                    .map(|proof| encoded_size(&proof.zerocheck))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .sum::<usize>()
             );
-            println!("lincheck={}", encoded_size(&proof.shrincs_proof.lincheck)?);
-            println!("wiring={}", encoded_size(&proof.shrincs_proof.wiring)?);
-            println!("pcs_open={}", encoded_size(pcs)?);
-            println!("ring_switches={}", encoded_size(&pcs.ring_switches)?);
-            println!("ligerito={}", encoded_size(lig)?);
-            println!(
-                "ligerito_initial_proof={}",
-                encoded_size(&lig.initial_proof)?
-            );
-            println!(
-                "ligerito_recursive_roots={}",
-                encoded_size(&lig.recursive_roots)?
-            );
-            println!(
-                "ligerito_recursive_proofs={}",
-                encoded_size(&lig.recursive_proofs)?
-            );
-            println!("ligerito_final_proof={}", encoded_size(&lig.final_proof)?);
-            println!(
-                "ligerito_sumcheck={}",
-                encoded_size(&lig.sumcheck_transcript)?
-            );
+            macro_rules! sum_size {
+                ($field:ident) => {
+                    proof
+                        .shrincs_proofs
+                        .iter()
+                        .map(|proof| encoded_size(&proof.$field))
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .sum::<usize>()
+                };
+            }
+            println!("lincheck={}", sum_size!(lincheck));
+            println!("wiring={}", sum_size!(wiring));
+            println!("pcs_open={}", sum_size!(pcs_open));
             println!(
                 "compression_count={}",
-                proof.shrincs_proof.compression_count
+                proof
+                    .shrincs_proofs
+                    .iter()
+                    .map(|proof| u64::from(proof.compression_count))
+                    .sum::<u64>()
             );
             println!("statements={}", proof.authorizations.len());
-            println!("circuit_m={}", proof.shrincs_proof.commitment.params.m);
-            println!(
-                "circuit_bits={}",
-                1u64.checked_shl(proof.shrincs_proof.commitment.params.m as u32)
-                    .unwrap_or(0)
-            );
+            for (index, batch) in proof.shrincs_proofs.iter().enumerate() {
+                println!("batch_{index}_statements={}", batch.metadata.len());
+                println!("batch_{index}_compressions={}", batch.compression_count);
+                println!("batch_{index}_circuit_m={}", batch.commitment.params.m);
+                println!("batch_{index}_bytes={}", encoded_size(batch)?);
+            }
         }
         Command::KeygenStatefulBatch {
             seeds,
