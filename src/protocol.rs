@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PQ_LEAF_VERSION: u8 = 0;
-const MAX_COMPRESSIONS_PER_BATCH: usize = 1 << 21;
+const DEFAULT_MAX_COMPRESSIONS_PER_BATCH: usize = 1 << 21;
 pub const BLOCK_PROOF_PROFILE: LigeritoProfile = LigeritoProfile::Slim;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,7 +197,21 @@ pub fn prove_block_with_profile(
             signature: authorization.signature.clone(),
         });
     }
-    let ranges = partition_committed_key_batches(&statements, MAX_COMPRESSIONS_PER_BATCH)?;
+    let max_compressions_per_batch = match std::env::var("FLOCKROOT_MAX_BATCH_COMPRESSIONS") {
+        Ok(value) => {
+            let limit = value
+                .parse::<usize>()
+                .context("parse FLOCKROOT_MAX_BATCH_COMPRESSIONS")?;
+            ensure!(
+                limit > 0,
+                "FLOCKROOT_MAX_BATCH_COMPRESSIONS must be positive"
+            );
+            limit
+        }
+        Err(std::env::VarError::NotPresent) => DEFAULT_MAX_COMPRESSIONS_PER_BATCH,
+        Err(error) => return Err(error).context("read FLOCKROOT_MAX_BATCH_COMPRESSIONS"),
+    };
+    let ranges = partition_committed_key_batches(&statements, max_compressions_per_batch)?;
     let shrincs_proofs = ranges
         .into_iter()
         .map(|range| prove_committed_key_batch_with_profile(&statements[range], profile))
