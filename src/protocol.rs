@@ -44,8 +44,104 @@ pub struct BlockStatement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlockrootBlockProof {
     pub version: u8,
+    #[serde(with = "compact_authorizations")]
     pub authorizations: Vec<PublicAuthorization>,
     pub shrincs_proof: BatchProof,
+}
+
+mod compact_authorizations {
+    use super::PublicAuthorization;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const VERSION: u8 = 0;
+    const MAX_TAPROOT_DEPTH: usize = 128;
+
+    pub fn serialize<S: Serializer>(
+        authorizations: &[PublicAuthorization],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let count: u16 = authorizations
+            .len()
+            .try_into()
+            .map_err(serde::ser::Error::custom)?;
+        let bit_count: usize = authorizations
+            .iter()
+            .map(|authorization| authorization.tap_path_order.len())
+            .sum();
+        let mut encoded = Vec::with_capacity(3 + authorizations.len() + bit_count.div_ceil(8));
+        encoded.push(VERSION);
+        encoded.extend_from_slice(&count.to_le_bytes());
+        for authorization in authorizations {
+            if authorization.tap_path_order.len() > MAX_TAPROOT_DEPTH {
+                return Err(serde::ser::Error::custom(
+                    "Taproot path exceeds depth limit",
+                ));
+            }
+            if authorization.tap_path_order.iter().any(|bit| *bit > 1) {
+                return Err(serde::ser::Error::custom("invalid Taproot path order bit"));
+            }
+            encoded.push(authorization.tap_path_order.len() as u8);
+        }
+        encoded.resize(encoded.len() + bit_count.div_ceil(8), 0);
+        let bits_start = 3 + authorizations.len();
+        let mut bit_index = 0;
+        for authorization in authorizations {
+            for &bit in &authorization.tap_path_order {
+                encoded[bits_start + bit_index / 8] |= bit << (bit_index % 8);
+                bit_index += 1;
+            }
+        }
+        serializer.serialize_bytes(&encoded)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PublicAuthorization>, D::Error> {
+        let encoded = Vec::<u8>::deserialize(deserializer)?;
+        if encoded.len() < 3 || encoded[0] != VERSION {
+            return Err(serde::de::Error::custom(
+                "invalid compact authorization header",
+            ));
+        }
+        let count = usize::from(u16::from_le_bytes([encoded[1], encoded[2]]));
+        if encoded.len() < 3 + count {
+            return Err(serde::de::Error::custom("truncated authorization depths"));
+        }
+        let depths = &encoded[3..3 + count];
+        if depths
+            .iter()
+            .any(|depth| usize::from(*depth) > MAX_TAPROOT_DEPTH)
+        {
+            return Err(serde::de::Error::custom("Taproot path exceeds depth limit"));
+        }
+        let bit_count = depths
+            .iter()
+            .map(|depth| usize::from(*depth))
+            .sum::<usize>();
+        let expected = 3 + count + bit_count.div_ceil(8);
+        if encoded.len() != expected {
+            return Err(serde::de::Error::custom(
+                "invalid compact authorization length",
+            ));
+        }
+        if bit_count % 8 != 0 && bit_count != 0 && encoded[expected - 1] >> (bit_count % 8) != 0 {
+            return Err(serde::de::Error::custom(
+                "nonzero authorization bit padding",
+            ));
+        }
+        let bits = &encoded[3 + count..];
+        let mut bit_index = 0;
+        let mut authorizations = Vec::with_capacity(count);
+        for &depth in depths {
+            let mut tap_path_order = Vec::with_capacity(usize::from(depth));
+            for _ in 0..depth {
+                tap_path_order.push((bits[bit_index / 8] >> (bit_index % 8)) & 1);
+                bit_index += 1;
+            }
+            authorizations.push(PublicAuthorization { tap_path_order });
+        }
+        Ok(authorizations)
+    }
 }
 
 pub fn prove_block(authorizations: &[BlockAuthorization]) -> Result<FlockrootBlockProof> {

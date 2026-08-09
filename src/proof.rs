@@ -132,6 +132,7 @@ enum RetainedWitness {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchProof {
     pub version: u8,
+    #[serde(with = "compact_metadata")]
     pub metadata: Vec<SignatureMetadata>,
     pub compression_count: u32,
     pub commitment: Commitment,
@@ -139,6 +140,161 @@ pub struct BatchProof {
     pub lincheck: LincheckProof,
     pub wiring: WiringProof,
     pub pcs_open: BatchOpeningProofLigerito,
+}
+
+mod compact_metadata {
+    use super::*;
+    use crate::shrincs::{
+        FXMSS_HEIGHT, HASH_SIZE, SPHX_LAYER_COUNT, StatefulMetadata, StatelessMetadata,
+    };
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const VERSION: u8 = 0;
+
+    pub fn serialize<S: Serializer>(
+        metadata: &[SignatureMetadata],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let count: u16 = metadata
+            .len()
+            .try_into()
+            .map_err(serde::ser::Error::custom)?;
+        let tag_bytes = metadata.len().div_ceil(8);
+        let mut encoded = Vec::with_capacity(3 + tag_bytes + metadata.len() * 20);
+        encoded.push(VERSION);
+        encoded.extend_from_slice(&count.to_le_bytes());
+        encoded.resize(3 + tag_bytes, 0);
+
+        for (index, item) in metadata.iter().enumerate() {
+            if matches!(item, SignatureMetadata::Stateless(_)) {
+                encoded[3 + index / 8] |= 1 << (index % 8);
+            }
+        }
+        for item in metadata {
+            match item {
+                SignatureMetadata::Stateful(item) => {
+                    if usize::from(item.leaf_depth) > FXMSS_HEIGHT {
+                        return Err(serde::ser::Error::custom(
+                            "stateful leaf depth exceeds limit",
+                        ));
+                    }
+                    let index_bytes = usize::from(item.leaf_depth).div_ceil(8);
+                    if item.leaf_depth < 64 && item.leaf_index >= (1u64 << item.leaf_depth) {
+                        return Err(serde::ser::Error::custom(
+                            "stateful leaf index exceeds depth",
+                        ));
+                    }
+                    encoded.push(item.leaf_depth);
+                    encoded.extend_from_slice(&item.leaf_index.to_be_bytes()[8 - index_bytes..]);
+                    encoded.extend_from_slice(&item.counter.to_be_bytes());
+                    encoded.extend_from_slice(&item.grind_digest);
+                }
+                SignatureMetadata::Stateless(item) => {
+                    encoded.extend_from_slice(&item.message_digest);
+                    for message in &item.layer_messages {
+                        encoded.extend_from_slice(message);
+                    }
+                }
+            }
+        }
+        serializer.serialize_bytes(&encoded)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<SignatureMetadata>, D::Error> {
+        let encoded = Vec::<u8>::deserialize(deserializer)?;
+        if encoded.len() < 3 || encoded[0] != VERSION {
+            return Err(serde::de::Error::custom("invalid compact metadata header"));
+        }
+        let count = usize::from(u16::from_le_bytes([encoded[1], encoded[2]]));
+        let tag_bytes = count.div_ceil(8);
+        if encoded.len() < 3 + tag_bytes {
+            return Err(serde::de::Error::custom("truncated compact metadata tags"));
+        }
+        if count % 8 != 0 && tag_bytes != 0 {
+            let used = count % 8;
+            if encoded[3 + tag_bytes - 1] >> used != 0 {
+                return Err(serde::de::Error::custom(
+                    "nonzero compact metadata tag padding",
+                ));
+            }
+        }
+
+        let tags = &encoded[3..3 + tag_bytes];
+        let mut cursor = 3 + tag_bytes;
+        let mut metadata = Vec::with_capacity(count);
+        for index in 0..count {
+            let stateless = (tags[index / 8] >> (index % 8)) & 1 == 1;
+            if stateless {
+                let size = 32 + SPHX_LAYER_COUNT * HASH_SIZE;
+                let end = cursor
+                    .checked_add(size)
+                    .ok_or_else(|| serde::de::Error::custom("compact metadata overflow"))?;
+                if end > encoded.len() {
+                    return Err(serde::de::Error::custom("truncated stateless metadata"));
+                }
+                let message_digest = encoded[cursor..cursor + 32].try_into().unwrap();
+                cursor += 32;
+                let mut layer_messages = [[0u8; HASH_SIZE]; SPHX_LAYER_COUNT];
+                for message in &mut layer_messages {
+                    message.copy_from_slice(&encoded[cursor..cursor + HASH_SIZE]);
+                    cursor += HASH_SIZE;
+                }
+                metadata.push(SignatureMetadata::Stateless(StatelessMetadata {
+                    message_digest,
+                    layer_messages,
+                }));
+            } else {
+                if cursor >= encoded.len() {
+                    return Err(serde::de::Error::custom(
+                        "truncated stateful metadata depth",
+                    ));
+                }
+                let leaf_depth = encoded[cursor];
+                cursor += 1;
+                if usize::from(leaf_depth) > FXMSS_HEIGHT {
+                    return Err(serde::de::Error::custom(
+                        "stateful leaf depth exceeds limit",
+                    ));
+                }
+                let index_bytes = usize::from(leaf_depth).div_ceil(8);
+                let end = cursor
+                    .checked_add(index_bytes + 2 + 16)
+                    .ok_or_else(|| serde::de::Error::custom("compact metadata overflow"))?;
+                if end > encoded.len() {
+                    return Err(serde::de::Error::custom("truncated stateful metadata"));
+                }
+                if leaf_depth % 8 != 0
+                    && index_bytes != 0
+                    && encoded[cursor] >> (leaf_depth % 8) != 0
+                {
+                    return Err(serde::de::Error::custom(
+                        "stateful leaf index exceeds depth",
+                    ));
+                }
+                let mut leaf_index_bytes = [0u8; 8];
+                leaf_index_bytes[8 - index_bytes..]
+                    .copy_from_slice(&encoded[cursor..cursor + index_bytes]);
+                cursor += index_bytes;
+                let leaf_index = u64::from_be_bytes(leaf_index_bytes);
+                let counter = u16::from_be_bytes(encoded[cursor..cursor + 2].try_into().unwrap());
+                cursor += 2;
+                let grind_digest = encoded[cursor..cursor + 16].try_into().unwrap();
+                cursor += 16;
+                metadata.push(SignatureMetadata::Stateful(StatefulMetadata {
+                    leaf_index,
+                    counter,
+                    leaf_depth,
+                    grind_digest,
+                }));
+            }
+        }
+        if cursor != encoded.len() {
+            return Err(serde::de::Error::custom("trailing compact metadata bytes"));
+        }
+        Ok(metadata)
+    }
 }
 
 pub fn prove_batch(statements: &[BatchStatement]) -> Result<BatchProof> {
