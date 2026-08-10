@@ -355,6 +355,22 @@ PCS prover data after commitment, computes and spills the constraint tables
 separately, and later recomputes the PCS data for opening. Its temporary files
 were removed after the proof completed.
 
+The Flock profile is selectable with `--profile fast|slim|secure`. The selected
+profile has a canonical one-byte encoding in the block proof, and verification
+rejects a profile mismatch. `Slim` remains the default. Repeating the two-batch
+in-memory measurement with the `Fast` profile gave:
+
+| Profile | Complete proof | Prove | Verify | Peak RSS | Logical compressions/s |
+|---|---:|---:|---:|---:|---:|
+| `Slim` | 747,014 B | 136.541 s | 24.749 s | 218.7 GiB | 18,299 |
+| `Fast` | 1,225,782 B | 101.540 s | 24.910 s | 184.4 GiB | 24,606 |
+
+The measured `Slim` artifact is 747,013 bytes because it predates the one-byte
+profile field; the current encoding adds that byte without changing its proof
+machinery. `Fast` is 25.6% faster and uses 15.7% less peak memory, but its proof
+is 478,768 bytes, or 64.1%, larger than `Slim`. The entire increase is in the
+PCS openings: 1,030,752 bytes with `Fast` versus 551,984 bytes with `Slim`.
+
 For minimum proof size, the prover was run with one `m = 38` batch and the
 spill/recompute mode:
 
@@ -451,6 +467,14 @@ two-batch proof SHA256:  6a9d86f71a7173f95c6ca7e51838ee0d6877b26e3347e246d90dc5c
 monolithic proof SHA256: bcab9658fb8c0696bc0f8d1057b802d3b82b07de2c6c2759ac2f82f0f69de91b
 ```
 
+The two-batch `Fast`-profile artifact and measurements are in:
+
+```text
+/home/user/flockroot-fast-9500
+
+proof SHA256: f289421818ea87607ac66fc04b9335452ad46964aa334200015989446f82c57c
+```
+
 Earlier artifacts remain on `large`:
 
 ```text
@@ -508,6 +532,7 @@ proof SHA256:        bd9f7206e05d0dd0f1bd5378210080c825556d4d384912a69cd78e99777
 | `ad6affb` | Add the PCS recompute/spill prover mode |
 | `e335f21` | Report exact compact proof component sizes |
 | `e4c2a81` | Make the prover batch limit configurable |
+| `1ad588d` | Make the block proof profile selectable |
 
 `/home/user/flock-secp`:
 
@@ -600,7 +625,8 @@ FLOCKROOT_TRACE_CACHE_DIR=/mnt/flock-spill/trace-cache \
   --bitcoind /home/user/bitcoin/flock/build/bin/bitcoind \
   --bitcoin-cli /home/user/bitcoin/flock/build/bin/bitcoin-cli \
   --work-dir /mnt/flock-spill/regtest \
-  --spends 9500
+  --spends 9500 \
+  --profile slim
 ```
 
 The smaller Core functional regression is:
@@ -615,3 +641,4 @@ used for block-scale key generation, signing, or benchmarking. The prover-only
 batch. Omit it to use the default `2^21` compression limit. Set
 `FLOCKROOT_SPILL_DIR` to a filesystem with at least 200 GiB free for the
 monolithic 9,500-spend run.
+Use `--profile fast` for the larger but faster Flock profile.
