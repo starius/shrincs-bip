@@ -523,6 +523,50 @@ circuit and public digests. A newly generated 64-spend proof was byte-for-byte
 identical to the previous artifact: 174,176 bytes with SHA-256
 `caadfd262bbe767e588bfce37a4839e70162c5f9dfbfd7745326e76b1d19f33a`.
 
+### Flat graph and bounded trace reconstruction
+
+A second verifier-memory pass changed the graph representation and trace
+reconstruction:
+
+- wire classes are stored as flat cell and offset arrays instead of millions
+  of separately allocated vectors;
+- canonical class order is a packed index array, avoiding a second copy of all
+  cells while sorting;
+- offsets, class order, route inputs, and graph endpoints use packed 32-bit
+  indices;
+- the circuit cycle check uses flat adjacency storage;
+- equal public constants are represented by one public circuit cell and all
+  uses are wired to it; and
+- verification reconstructs traces in bounded parallel chunks of 256 and
+  feeds them directly into graph compilation. The chunk size can be changed
+  with `FLOCKROOT_VERIFY_TRACE_CHUNK`.
+
+Interning constants is a circuit change, not only an in-memory representation
+change. It enforces the same equalities: every destination formerly wired to
+an independent copy of a public value is instead wired to one public cell with
+that value. The circuit digest and proof bytes therefore changed. In the
+larger proof batch, this reduced public circuit words from 8,108,523 to 64,288
+and wire classes from 14,573,746 to 6,529,511.
+
+Three sequential 9,500-spend verification runs had end-to-end wall times of
+8.14, 8.47, and 8.12 seconds. Their peak RSS values were 1,099,928, 1,090,920,
+and 1,094,744 KiB, or about 1.04 GiB. Internal block-verification times were
+7.265, 7.593, and 7.241 seconds.
+
+The regenerated two-batch proof is 731,602 bytes. It took 112.81 seconds to
+prove and used 170,434,604 KiB (162.5 GiB) peak RSS. Its contents are:
+
+| Component | Bytes |
+|---|---:|
+| Public authorizations | 11,886 |
+| SHRINCS metadata | 172,210 |
+| Commitments | 138 |
+| Zerocheck | 6,160 |
+| Lincheck | 2,720 |
+| Wiring | 29,104 |
+| PCS openings | 509,360 |
+| Framing | 24 |
+
 Caching a complete circuit was considered but not used. Its topology depends
 on the block's SHRINCS metadata and Taproot paths, so it would only avoid work
 when verifying the same block again. A padded universal circuit would also
