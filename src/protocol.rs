@@ -10,6 +10,7 @@ use crate::recoverable::{
 use crate::shrincs::{ShrincsPublicKey, StatefulSignature};
 use anyhow::{Context, Result, ensure};
 use flock_core::pcs::ligerito::LigeritoProfile;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -301,6 +302,8 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
+    let verify_started = std::time::Instant::now();
+    let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
     ensure!(proof.version == 9, "unsupported Flockroot proof version");
     ensure!(proof.profile == profile, "Flockroot proof profile mismatch");
     ensure!(
@@ -313,6 +316,7 @@ pub fn verify_block_with_profile(
         "too many Flockroot statements"
     );
 
+    let phase = std::time::Instant::now();
     let mut statements = Vec::with_capacity(expected.len());
     for (statement, authorization) in expected.iter().zip(&proof.authorizations) {
         ensure!(
@@ -329,11 +333,18 @@ pub fn verify_block_with_profile(
             message: statement.message.to_vec(),
         });
     }
+    if timing {
+        eprintln!(
+            "flockroot verify native opening recovery: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
     ensure!(
         !proof.shrincs_proofs.is_empty(),
         "empty Flockroot proof list"
     );
     let mut offset = 0usize;
+    let mut batches = Vec::with_capacity(proof.shrincs_proofs.len());
     for shrincs_proof in &proof.shrincs_proofs {
         let end = offset
             .checked_add(shrincs_proof.metadata.len())
@@ -342,13 +353,37 @@ pub fn verify_block_with_profile(
             end <= statements.len(),
             "too many Flockroot proof statements"
         );
-        verify_committed_key_batch_with_profile(&statements[offset..end], shrincs_proof, profile)?;
+        batches.push((offset, end, shrincs_proof));
         offset = end;
     }
     ensure!(
         offset == statements.len(),
         "missing Flockroot proof statements"
     );
+    batches.par_iter().enumerate().try_for_each(
+        |(batch, &(start, end, shrincs_proof))| -> Result<()> {
+            let phase = std::time::Instant::now();
+            verify_committed_key_batch_with_profile(
+                &statements[start..end],
+                shrincs_proof,
+                profile,
+            )?;
+            if timing {
+                eprintln!(
+                    "flockroot verify batch {batch}: {:.3}s ({} statements)",
+                    phase.elapsed().as_secs_f64(),
+                    end - start,
+                );
+            }
+            Ok(())
+        },
+    )?;
+    if timing {
+        eprintln!(
+            "flockroot verify block total: {:.3}s",
+            verify_started.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }
 

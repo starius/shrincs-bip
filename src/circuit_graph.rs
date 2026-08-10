@@ -1,5 +1,5 @@
 use crate::trace::{BridgePosition, BridgeRegion, Compression, TraceResult, WiringConstraint};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use flock_core::circuit::{Cell, Circuit};
 use flock_core::field::F128;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
@@ -7,6 +7,7 @@ use flock_core::schedule::{IoWord, Registry, TableType};
 use flock_core::union::SlotWitnessDest;
 use flock_prover::r1cs_hashes::sha2;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 const SHA_SCHEMA_WORDS: [usize; 8] = [0, 1, 4, 5, 6, 7, 2, 3];
 
@@ -22,7 +23,7 @@ enum ByteBinding {
     Constant(u8),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RouteTemplate {
     inputs: u8,
     lanes: [u8; 16],
@@ -37,7 +38,8 @@ enum RouteInput {
 
 #[derive(Clone, Debug)]
 struct RouteInvocation {
-    inputs: Vec<RouteInput>,
+    input_start: u32,
+    input_count: u8,
     output: ShaWord,
 }
 
@@ -50,25 +52,18 @@ pub struct CircuitGraph {
     pub public: Vec<F128>,
     wires: Vec<Vec<Cell>>,
     route_rows: Vec<Vec<RouteInvocation>>,
+    route_inputs: Vec<RouteInput>,
     pub route_gate_count: usize,
 }
 
 impl CircuitGraph {
     pub fn compile(traces: &[TraceResult]) -> Result<Self> {
-        let mut compressions = Vec::new();
-        let mut constraints = Vec::new();
+        let compression_count = traces.iter().map(|trace| trace.compressions.len()).sum();
+        let mut compressions = Vec::with_capacity(compression_count);
         for trace in traces {
-            let offset: u32 = compressions.len().try_into()?;
             compressions.extend_from_slice(&trace.compressions);
-            constraints.extend(
-                trace
-                    .constraints
-                    .iter()
-                    .cloned()
-                    .map(|constraint| offset_constraint(constraint, offset)),
-            );
         }
-        compile_graph(compressions, &constraints)
+        compile_graph(compressions, traces)
     }
 
     pub fn circuit(&self) -> Result<Circuit> {
@@ -94,8 +89,9 @@ impl CircuitGraph {
         let input_count = r1cs.const_pin.expect("route gate has a pin") / 128 - 1;
         let output_col = input_count;
         for (row, invocation) in rows.iter().enumerate() {
-            debug_assert_eq!(invocation.inputs.len(), input_count);
-            for (column, input) in invocation.inputs.iter().enumerate() {
+            let inputs = invocation_inputs(&self.route_inputs, invocation);
+            debug_assert_eq!(inputs.len(), input_count);
+            for (column, input) in inputs.iter().enumerate() {
                 z[column * capacity + row] = self.route_input_value(input);
             }
             z[output_col * capacity + row] = sha_word_value(&self.compressions, invocation.output);
@@ -133,7 +129,10 @@ impl CircuitGraph {
         let input_count = r1cs.const_pin.expect("route gate has a pin") / 128 - 1;
         let output_col = input_count;
         for (row, invocation) in rows.iter().enumerate() {
-            for (column, input) in invocation.inputs.iter().enumerate() {
+            for (column, input) in invocation_inputs(&self.route_inputs, invocation)
+                .iter()
+                .enumerate()
+            {
                 let value = self.route_input_value(input);
                 destination.z[column * capacity + row] = value;
                 destination.a[column * capacity + row] = value;
@@ -161,106 +160,97 @@ impl CircuitGraph {
     }
 }
 
-fn compile_graph(
-    compressions: Vec<Compression>,
-    constraints: &[WiringConstraint],
-) -> Result<CircuitGraph> {
+fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Result<CircuitGraph> {
     ensure!(!compressions.is_empty(), "empty compression graph");
-    let mut destinations = HashMap::<ShaWord, [Option<ByteBinding>; 16]>::new();
-    for constraint in constraints {
-        match *constraint {
-            WiringConstraint::Equal(source, destination) => {
-                let (source_word, source_byte) = stock_position(source);
-                let (destination_word, destination_byte) = stock_position(destination);
-                set_binding(
-                    &mut destinations,
-                    destination_word,
-                    destination_byte,
-                    ByteBinding::Source(source_word, source_byte),
-                )?;
-            }
-            WiringConstraint::Constant(position, value) => {
-                let (word, byte) = stock_position(position);
-                set_binding(&mut destinations, word, byte, ByteBinding::Constant(value))?;
-            }
-        }
-    }
-
+    let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
+    let mut phase = Instant::now();
     let mut public = Vec::<F128>::new();
     let mut direct_edges = Vec::<(Endpoint, Endpoint)>::new();
     let mut route_specs = Vec::<(RouteTemplate, RouteInvocation)>::new();
-    let mut destinations = destinations.into_iter().collect::<Vec<_>>();
-    destinations.sort_unstable_by_key(|(word, _)| *word);
-    for (destination, lanes) in destinations {
-        if let Some(source) = direct_source(&lanes) {
-            direct_edges.push((Endpoint::Sha(source), Endpoint::Sha(destination)));
-            continue;
-        }
-        if let Some(value) = direct_constant(&lanes) {
-            let index = public.len();
-            public.push(value);
-            direct_edges.push((Endpoint::Public(index), Endpoint::Sha(destination)));
-            continue;
-        }
-
-        let mut source_set = BTreeSet::<ShaWord>::new();
-        for binding in lanes.iter().flatten() {
-            if let ByteBinding::Source(word, _) = binding {
-                source_set.insert(*word);
+    let mut route_inputs = Vec::<RouteInput>::new();
+    let mut compression_offset = 0u32;
+    for trace in traces {
+        // Output bindings are added after a hash graph has been built. Keep
+        // this small late set aside, then merge it with the already ordered
+        // input-word constraints to preserve the canonical ShaWord order.
+        let mut late = BTreeMap::<ShaWord, [Option<ByteBinding>; 16]>::new();
+        for constraint in &trace.constraints {
+            let (destination, destination_byte, binding) =
+                constraint_binding(constraint, compression_offset);
+            if matches!(destination.word, 2 | 3) {
+                set_lane(
+                    late.entry(destination).or_insert([None; 16]),
+                    destination_byte,
+                    binding,
+                )?;
             }
         }
-        let sources = source_set
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, word)| Ok((word, u8::try_from(index)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut inputs = source_set
-            .iter()
-            .copied()
-            .map(RouteInput::Sha)
-            .collect::<Vec<_>>();
-        let constant_index = if lanes
-            .iter()
-            .any(|lane| matches!(lane, Some(ByteBinding::Constant(_))))
-        {
-            let mut bytes = [0u8; 16];
-            for (lane, binding) in lanes.iter().enumerate() {
-                if let Some(ByteBinding::Constant(value)) = binding {
-                    bytes[lane] = *value;
-                }
+        let mut late = late.into_iter().peekable();
+        let mut current = None::<(ShaWord, [Option<ByteBinding>; 16])>;
+        for constraint in &trace.constraints {
+            let (destination, destination_byte, binding) =
+                constraint_binding(constraint, compression_offset);
+            if matches!(destination.word, 2 | 3) {
+                continue;
             }
-            let index = public.len();
-            public.push(f128_from_bytes(bytes));
-            inputs.push(RouteInput::Public(index));
-            Some((inputs.len() - 1) as u8)
-        } else {
-            None
-        };
-        let passthrough = inputs.len() as u8;
-        inputs.push(RouteInput::PrivatePassthrough(destination));
-
-        let mut template_lanes = [0u8; 16];
-        for (lane, binding) in lanes.iter().enumerate() {
-            let (input, source_byte) = match binding {
-                Some(ByteBinding::Source(word, byte)) => (sources[word], *byte),
-                Some(ByteBinding::Constant(_)) => (constant_index.unwrap(), lane as u8),
-                None => (passthrough, lane as u8),
-            };
-            template_lanes[lane] = input * 16 + source_byte;
+            if current
+                .as_ref()
+                .is_some_and(|(word, _)| *word != destination)
+            {
+                let (word, lanes) = current.take().unwrap();
+                finish_destination_in_order(
+                    word,
+                    lanes,
+                    &mut late,
+                    &mut public,
+                    &mut direct_edges,
+                    &mut route_specs,
+                    &mut route_inputs,
+                )?;
+            }
+            let (word, lanes) = current.get_or_insert((destination, [None; 16]));
+            ensure!(
+                *word == destination,
+                "SHA constraints are not grouped by destination word"
+            );
+            set_lane(lanes, destination_byte, binding)?;
         }
-        route_specs.push((
-            RouteTemplate {
-                inputs: inputs.len().try_into()?,
-                lanes: template_lanes,
-            },
-            RouteInvocation {
-                inputs,
-                output: destination,
-            },
-        ));
+        if let Some((word, lanes)) = current.take() {
+            finish_destination_in_order(
+                word,
+                lanes,
+                &mut late,
+                &mut public,
+                &mut direct_edges,
+                &mut route_specs,
+                &mut route_inputs,
+            )?;
+        }
+        for (word, lanes) in late {
+            finish_destination(
+                word,
+                lanes,
+                &mut public,
+                &mut direct_edges,
+                &mut route_specs,
+                &mut route_inputs,
+            )?;
+        }
+        compression_offset = compression_offset
+            .checked_add(trace.compressions.len().try_into()?)
+            .context("compression offset overflow")?;
+    }
+    if timing {
+        eprintln!(
+            "  graph destinations: {:.3}s ({} routes, {} direct, {} public)",
+            phase.elapsed().as_secs_f64(),
+            route_specs.len(),
+            direct_edges.len(),
+            public.len(),
+        );
     }
 
+    phase = Instant::now();
     let mut templates = route_specs
         .iter()
         .map(|(template, _)| template.clone())
@@ -268,15 +258,26 @@ fn compile_graph(
         .into_iter()
         .collect::<Vec<_>>();
     templates.sort_by_key(|template| (std::cmp::Reverse(route_k_log(template)), template.clone()));
+    let template_indices = templates
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, template)| (template, index))
+        .collect::<HashMap<_, _>>();
     let mut route_rows = vec![Vec::new(); templates.len()];
     for (template, invocation) in route_specs {
-        let index = templates
-            .iter()
-            .position(|candidate| candidate == &template)
-            .unwrap();
+        let index = template_indices[&template];
         route_rows[index].push(invocation);
     }
+    if timing {
+        eprintln!(
+            "  graph route grouping: {:.3}s ({} templates)",
+            phase.elapsed().as_secs_f64(),
+            templates.len(),
+        );
+    }
 
+    phase = Instant::now();
     let max_count = compressions
         .len()
         .max(route_rows.iter().map(Vec::len).max().unwrap_or(0))
@@ -309,7 +310,14 @@ fn compile_graph(
     let counts = std::iter::once(compressions.len())
         .chain(route_rows.iter().map(Vec::len))
         .collect::<Vec<_>>();
+    if timing {
+        eprintln!(
+            "  graph relation setup: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
 
+    phase = Instant::now();
     let gate_slots = registry
         .types()
         .iter()
@@ -317,38 +325,104 @@ fn compile_graph(
         .sum::<usize>();
     let public_cell =
         |index: usize| Cell::new(gate_slots + (index >> nu), index & ((1usize << nu) - 1));
-    let mut edges = direct_edges
-        .into_iter()
-        .map(|(a, b)| {
-            (
-                endpoint_cell(a, public_cell, nu),
-                endpoint_cell(b, public_cell, nu),
-            )
-        })
-        .collect::<Vec<_>>();
+    let sha_endpoint_count = compressions
+        .len()
+        .checked_mul(8)
+        .context("SHA endpoint count overflow")?;
+    let endpoint_capacity = sha_endpoint_count
+        .checked_add(public.len())
+        .context("endpoint count overflow")?;
+    ensure!(
+        endpoint_capacity <= u32::MAX as usize,
+        "too many wiring endpoints"
+    );
+    let mut endpoint_parent = vec![u32::MAX; endpoint_capacity];
+    let mut active_endpoints = Vec::<u32>::new();
+    for &(source, destination) in &direct_edges {
+        let source_id = intern_endpoint_dense(
+            source,
+            sha_endpoint_count,
+            &mut endpoint_parent,
+            &mut active_endpoints,
+        );
+        let destination_id = intern_endpoint_dense(
+            destination,
+            sha_endpoint_count,
+            &mut endpoint_parent,
+            &mut active_endpoints,
+        );
+        union_endpoints(&mut endpoint_parent, source_id, destination_id);
+    }
+    for rows in &route_rows {
+        for invocation in rows {
+            for input in invocation_inputs(&route_inputs, invocation) {
+                if let Some(source) = route_source(input) {
+                    intern_endpoint_dense(
+                        source,
+                        sha_endpoint_count,
+                        &mut endpoint_parent,
+                        &mut active_endpoints,
+                    );
+                }
+            }
+        }
+    }
+    for &index in &active_endpoints {
+        endpoint_root(&mut endpoint_parent, index);
+    }
+    let mut root_group = vec![u32::MAX; endpoint_parent.len()];
+    let mut endpoint_groups = Vec::<Vec<Cell>>::new();
+    for &index in &active_endpoints {
+        let root = endpoint_parent[index as usize] as usize;
+        let group = if root_group[root] == u32::MAX {
+            root_group[root] = endpoint_groups.len().try_into()?;
+            endpoint_groups.push(Vec::new());
+            endpoint_groups.len() - 1
+        } else {
+            root_group[root] as usize
+        };
+        endpoint_groups[group].push(endpoint_cell(
+            endpoint_from_index(index, sha_endpoint_count),
+            &public_cell,
+        ));
+    }
+
+    let mut wires = Vec::<Vec<Cell>>::new();
     let mut route_slot_base = 8usize;
     for (route_type, rows) in route_rows.iter().enumerate() {
         for (row, invocation) in rows.iter().enumerate() {
-            for (input_col, input) in invocation.inputs.iter().enumerate() {
-                match input {
-                    RouteInput::Sha(word) => {
-                        edges.push((sha_cell(*word), Cell::new(route_slot_base + input_col, row)))
-                    }
-                    RouteInput::Public(index) => edges.push((
-                        public_cell(*index),
-                        Cell::new(route_slot_base + input_col, row),
-                    )),
-                    RouteInput::PrivatePassthrough(_) => {}
-                }
+            let inputs = invocation_inputs(&route_inputs, invocation);
+            for (input_col, input) in inputs.iter().enumerate() {
+                let Some(source) = route_source(input) else {
+                    continue;
+                };
+                let source_id = endpoint_index(source, sha_endpoint_count);
+                let root = endpoint_parent[source_id] as usize;
+                let group = root_group[root] as usize;
+                endpoint_groups[group].push(Cell::new(route_slot_base + input_col, row));
             }
-            edges.push((
-                Cell::new(route_slot_base + invocation.inputs.len(), row),
-                sha_cell(invocation.output),
-            ));
+            let destination = Endpoint::Sha(invocation.output);
+            let output_cell = Cell::new(route_slot_base + inputs.len(), row);
+            let destination_id = endpoint_index(destination, sha_endpoint_count);
+            if endpoint_parent[destination_id] != u32::MAX {
+                let root = endpoint_parent[destination_id] as usize;
+                let group = root_group[root] as usize;
+                endpoint_groups[group].push(output_cell);
+            } else {
+                wires.push(vec![output_cell, endpoint_cell(destination, &public_cell)]);
+            }
         }
         route_slot_base += registry.types()[route_type + 1].io_schema.len();
     }
-    let wires = edge_components(edges);
+    wires.extend(endpoint_groups.into_iter().filter(|group| group.len() > 1));
+    if timing {
+        eprintln!(
+            "  graph wiring: {:.3}s ({} classes, {} endpoints)",
+            phase.elapsed().as_secs_f64(),
+            wires.len(),
+            active_endpoints.len(),
+        );
+    }
     let route_gate_count = route_rows.iter().map(Vec::len).sum();
     Ok(CircuitGraph {
         compressions,
@@ -358,72 +432,79 @@ fn compile_graph(
         public,
         wires,
         route_rows,
+        route_inputs,
         route_gate_count,
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Endpoint {
     Sha(ShaWord),
     Public(usize),
 }
 
-fn endpoint_cell(endpoint: Endpoint, public_cell: impl Fn(usize) -> Cell, _nu: usize) -> Cell {
+fn endpoint_cell(endpoint: Endpoint, public_cell: impl Fn(usize) -> Cell) -> Cell {
     match endpoint {
         Endpoint::Sha(word) => sha_cell(word),
         Endpoint::Public(i) => public_cell(i),
     }
 }
 
-fn edge_components(edges: Vec<(Cell, Cell)>) -> Vec<Vec<Cell>> {
-    let mut cells = HashMap::<Cell, usize>::with_capacity(edges.len());
-    let mut values = Vec::<Cell>::new();
-    let mut parent = Vec::<usize>::new();
-    fn intern(
-        cell: Cell,
-        cells: &mut HashMap<Cell, usize>,
-        values: &mut Vec<Cell>,
-        parent: &mut Vec<usize>,
-    ) -> usize {
-        if let Some(&index) = cells.get(&cell) {
-            return index;
-        }
-        let index = values.len();
-        cells.insert(cell, index);
-        values.push(cell);
-        parent.push(index);
-        index
+fn route_source(input: &RouteInput) -> Option<Endpoint> {
+    match input {
+        RouteInput::Sha(word) => Some(Endpoint::Sha(*word)),
+        RouteInput::Public(index) => Some(Endpoint::Public(*index)),
+        RouteInput::PrivatePassthrough(_) => None,
     }
-    fn root(parent: &mut [usize], mut index: usize) -> usize {
-        while parent[index] != index {
-            parent[index] = parent[parent[index]];
-            index = parent[index];
-        }
-        index
+}
+
+fn endpoint_index(endpoint: Endpoint, sha_endpoint_count: usize) -> usize {
+    match endpoint {
+        Endpoint::Sha(word) => word.compression as usize * 8 + usize::from(word.word),
+        Endpoint::Public(index) => sha_endpoint_count + index,
     }
-    for (a, b) in edges {
-        let ia = intern(a, &mut cells, &mut values, &mut parent);
-        let ib = intern(b, &mut cells, &mut values, &mut parent);
-        let ra = root(&mut parent, ia);
-        let rb = root(&mut parent, ib);
-        if ra != rb {
-            parent[rb] = ra;
-        }
+}
+
+fn endpoint_from_index(index: u32, sha_endpoint_count: usize) -> Endpoint {
+    let index = index as usize;
+    if index < sha_endpoint_count {
+        Endpoint::Sha(ShaWord {
+            compression: (index / 8) as u32,
+            word: (index % 8) as u8,
+        })
+    } else {
+        Endpoint::Public(index - sha_endpoint_count)
     }
-    let mut groups = HashMap::<usize, Vec<Cell>>::new();
-    for (index, cell) in values.into_iter().enumerate() {
-        let key = root(&mut parent, index);
-        groups.entry(key).or_default().push(cell);
+}
+
+fn intern_endpoint_dense(
+    endpoint: Endpoint,
+    sha_endpoint_count: usize,
+    parent: &mut [u32],
+    active: &mut Vec<u32>,
+) -> u32 {
+    let index = endpoint_index(endpoint, sha_endpoint_count);
+    if parent[index] == u32::MAX {
+        parent[index] = index as u32;
+        active.push(index as u32);
     }
-    let mut components = groups
-        .into_values()
-        .filter(|group| group.len() > 1)
-        .collect::<Vec<_>>();
-    for component in &mut components {
-        component.sort_unstable();
+    index as u32
+}
+
+fn endpoint_root(parent: &mut [u32], mut index: u32) -> u32 {
+    while parent[index as usize] != index {
+        parent[index as usize] = parent[parent[index as usize] as usize];
+        index = parent[index as usize];
     }
-    components.sort_unstable_by_key(|component| component[0]);
-    components
+    index
+}
+
+fn union_endpoints(parent: &mut [u32], a: u32, b: u32) {
+    let a = endpoint_root(parent, a);
+    let b = endpoint_root(parent, b);
+    if a != b {
+        parent[b as usize] = a;
+    }
 }
 
 fn sha_schema() -> Vec<IoWord> {
@@ -527,19 +608,161 @@ fn direct_constant(lanes: &[Option<ByteBinding>; 16]) -> Option<F128> {
     Some(f128_from_bytes(bytes))
 }
 
-fn set_binding(
-    destinations: &mut HashMap<ShaWord, [Option<ByteBinding>; 16]>,
-    word: ShaWord,
-    byte: u8,
-    binding: ByteBinding,
+fn finish_destination(
+    destination: ShaWord,
+    lanes: [Option<ByteBinding>; 16],
+    public: &mut Vec<F128>,
+    direct_edges: &mut Vec<(Endpoint, Endpoint)>,
+    route_specs: &mut Vec<(RouteTemplate, RouteInvocation)>,
+    route_inputs: &mut Vec<RouteInput>,
 ) -> Result<()> {
-    let slot = &mut destinations.entry(word).or_insert([None; 16])[usize::from(byte)];
+    if let Some(source) = direct_source(&lanes) {
+        direct_edges.push((Endpoint::Sha(source), Endpoint::Sha(destination)));
+        return Ok(());
+    }
+    if let Some(value) = direct_constant(&lanes) {
+        let index = public.len();
+        public.push(value);
+        direct_edges.push((Endpoint::Public(index), Endpoint::Sha(destination)));
+        return Ok(());
+    }
+
+    let mut source_words = [ShaWord {
+        compression: 0,
+        word: 0,
+    }; 16];
+    let mut source_count = 0usize;
+    for binding in lanes.iter().flatten() {
+        if let ByteBinding::Source(word, _) = binding
+            && !source_words[..source_count].contains(word)
+        {
+            source_words[source_count] = *word;
+            source_count += 1;
+        }
+    }
+    let sources = &mut source_words[..source_count];
+    sources.sort_unstable();
+    let input_start: u32 = route_inputs.len().try_into()?;
+    route_inputs.extend(sources.iter().copied().map(RouteInput::Sha));
+    let constant_index = if lanes
+        .iter()
+        .any(|lane| matches!(lane, Some(ByteBinding::Constant(_))))
+    {
+        let mut bytes = [0u8; 16];
+        for (lane, binding) in lanes.iter().enumerate() {
+            if let Some(ByteBinding::Constant(value)) = binding {
+                bytes[lane] = *value;
+            }
+        }
+        let index = public.len();
+        public.push(f128_from_bytes(bytes));
+        route_inputs.push(RouteInput::Public(index));
+        Some(u8::try_from(route_inputs.len() - 1 - input_start as usize)?)
+    } else {
+        None
+    };
+    let passthrough = u8::try_from(route_inputs.len() - input_start as usize)?;
+    route_inputs.push(RouteInput::PrivatePassthrough(destination));
+    let input_count = u8::try_from(route_inputs.len() - input_start as usize)?;
+
+    let mut template_lanes = [0u8; 16];
+    for (lane, binding) in lanes.iter().enumerate() {
+        let (input, source_byte) = match binding {
+            Some(ByteBinding::Source(word, byte)) => {
+                (u8::try_from(sources.binary_search(word).unwrap())?, *byte)
+            }
+            Some(ByteBinding::Constant(_)) => (constant_index.unwrap(), lane as u8),
+            None => (passthrough, lane as u8),
+        };
+        template_lanes[lane] = input * 16 + source_byte;
+    }
+    route_specs.push((
+        RouteTemplate {
+            inputs: input_count,
+            lanes: template_lanes,
+        },
+        RouteInvocation {
+            input_start,
+            input_count,
+            output: destination,
+        },
+    ));
+    Ok(())
+}
+
+fn finish_destination_in_order(
+    destination: ShaWord,
+    lanes: [Option<ByteBinding>; 16],
+    late: &mut std::iter::Peekable<
+        std::collections::btree_map::IntoIter<ShaWord, [Option<ByteBinding>; 16]>,
+    >,
+    public: &mut Vec<F128>,
+    direct_edges: &mut Vec<(Endpoint, Endpoint)>,
+    route_specs: &mut Vec<(RouteTemplate, RouteInvocation)>,
+    route_inputs: &mut Vec<RouteInput>,
+) -> Result<()> {
+    while late.peek().is_some_and(|(word, _)| *word < destination) {
+        let (word, lanes) = late.next().unwrap();
+        finish_destination(word, lanes, public, direct_edges, route_specs, route_inputs)?;
+    }
+    ensure!(
+        late.peek().is_none_or(|(word, _)| *word != destination),
+        "duplicate late SHA destination word"
+    );
+    finish_destination(
+        destination,
+        lanes,
+        public,
+        direct_edges,
+        route_specs,
+        route_inputs,
+    )
+}
+
+fn invocation_inputs<'a>(
+    inputs: &'a [RouteInput],
+    invocation: &RouteInvocation,
+) -> &'a [RouteInput] {
+    let start = invocation.input_start as usize;
+    &inputs[start..start + usize::from(invocation.input_count)]
+}
+
+fn set_lane(lanes: &mut [Option<ByteBinding>; 16], byte: u8, binding: ByteBinding) -> Result<()> {
+    let slot = &mut lanes[usize::from(byte)];
     ensure!(
         slot.is_none() || *slot == Some(binding),
         "conflicting SHA byte constraints"
     );
     *slot = Some(binding);
     Ok(())
+}
+
+fn stock_position_with_offset(position: BridgePosition, offset: u32) -> (ShaWord, u8) {
+    let (mut word, byte) = stock_position(position);
+    word.compression += offset;
+    (word, byte)
+}
+
+fn constraint_binding(
+    constraint: &WiringConstraint,
+    compression_offset: u32,
+) -> (ShaWord, u8, ByteBinding) {
+    match *constraint {
+        WiringConstraint::Equal(source, destination) => {
+            let (source_word, source_byte) = stock_position_with_offset(source, compression_offset);
+            let (destination_word, destination_byte) =
+                stock_position_with_offset(destination, compression_offset);
+            (
+                destination_word,
+                destination_byte,
+                ByteBinding::Source(source_word, source_byte),
+            )
+        }
+        WiringConstraint::Constant(position, value) => {
+            let (word, byte) = stock_position_with_offset(position, compression_offset);
+            (word, byte, ByteBinding::Constant(value))
+        }
+    }
 }
 
 fn stock_position(position: BridgePosition) -> (ShaWord, u8) {
@@ -620,17 +843,4 @@ fn batch_major_lincheck_stripe(z: &[F128], capacity: usize, count: usize, k: usi
         }
     }
     stripe
-}
-
-fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstraint {
-    let shift = |mut position: BridgePosition| {
-        position.compression += offset;
-        position
-    };
-    match constraint {
-        WiringConstraint::Equal(a, b) => WiringConstraint::Equal(shift(a), shift(b)),
-        WiringConstraint::Constant(position, value) => {
-            WiringConstraint::Constant(shift(position), value)
-        }
-    }
 }

@@ -1024,6 +1024,8 @@ fn verify_batch_inner(
     proof: &BatchProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
+    let verify_started = Instant::now();
+    let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
     ensure!(
         proof.version == mode.version(),
         "wrong proof relation version"
@@ -1038,8 +1040,9 @@ fn verify_batch_inner(
         sl_root: [0; 16],
         sf_root: [0; 16],
     };
+    let phase = Instant::now();
     let traces = inputs
-        .iter()
+        .par_iter()
         .zip(&proof.metadata)
         .map(|(input, metadata)| {
             match (input.taproot_opening, metadata) {
@@ -1091,11 +1094,28 @@ fn verify_batch_inner(
             .context("rebuild public SHRINCS relation")
         })
         .collect::<Result<Vec<_>>>()?;
+    if timing {
+        eprintln!(
+            "flockroot verify trace reconstruction: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
+    let phase = Instant::now();
     let graph = CircuitGraph::compile(&traces)?;
+    if timing {
+        eprintln!(
+            "flockroot verify graph compilation: {:.3}s, {} compressions, {} route gates, {} route types",
+            phase.elapsed().as_secs_f64(),
+            graph.compressions.len(),
+            graph.route_gate_count,
+            graph.r1cs.len() - 1,
+        );
+    }
     ensure!(
         graph.compressions.len() == proof.compression_count as usize,
         "compression count mismatch"
     );
+    let phase = Instant::now();
     let union = UnionInstance::new(&graph.registry, graph.counts.clone());
     let pcs_params = circuit_pcs_params(&union, profile);
     ensure!(
@@ -1103,7 +1123,12 @@ fn verify_batch_inner(
         "unexpected Flock PCS parameters"
     );
     let circuit = graph.circuit()?;
-    if std::env::var_os("FLOCKROOT_TIMING").is_some() {
+    if timing {
+        eprintln!(
+            "flockroot verify circuit setup: {:.3}s, dense m={}",
+            phase.elapsed().as_secs_f64(),
+            union.dense_m(),
+        );
         eprintln!(
             "flockroot verify circuit digest: {}",
             hex::encode(circuit.digest())
@@ -1113,6 +1138,7 @@ fn verify_batch_inner(
             hex::encode(hash_f128(&graph.public))
         );
     }
+    let phase = Instant::now();
     let circuits = graph
         .r1cs
         .iter()
@@ -1120,6 +1146,13 @@ fn verify_batch_inner(
         .collect::<Vec<_>>();
     let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
     bind_public_batch(&mut challenger, inputs, &proof.metadata, mode);
+    if timing {
+        eprintln!(
+            "flockroot verify transcript setup: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+    }
+    let phase = Instant::now();
     flock_core::verifier::verify_ligerito_jagged_union_circuit(
         &union,
         &circuit,
@@ -1131,6 +1164,16 @@ fn verify_batch_inner(
         &mut challenger,
     )
     .map_err(|error| anyhow::anyhow!("Flock circuit verification failed: {error:?}"))?;
+    if timing {
+        eprintln!(
+            "flockroot cryptographic verification: {:.3}s",
+            phase.elapsed().as_secs_f64()
+        );
+        eprintln!(
+            "flockroot total verification: {:.3}s",
+            verify_started.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }
 
