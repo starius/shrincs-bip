@@ -467,6 +467,35 @@ which accounts for the verification regression. In-place witness generation
 removes staging copies, and the scratch allocator is cleared between the two
 independent batches; the later PCS phases still dominate peak memory.
 
+### Routing verifier optimization
+
+The 60.1-second result above included 39.2 seconds rebuilding the routing
+graph, 5.0 seconds rebuilding public traces, 3.9 seconds constructing Flock
+circuits, and 8.8 seconds in cryptographic verification. The verifier was
+changed without changing the circuit digest, proof bytes, or proved relation:
+
+- public traces and the two independent proof batches are verified in
+  parallel;
+- ordered trace constraints are compiled as a stream instead of being copied
+  into a global hash table and sorted again;
+- SHA/public endpoints use dense integer identifiers, route inputs use flat
+  storage, and the endpoint partition is built before materializing wire
+  classes;
+- Flock constructs its dense wiring permutation only for proving. Verification
+  evaluates the same permutation-tag polynomial as the identity polynomial
+  plus corrections for nontrivial wire cells;
+- canonical wire-class sorting is parallel.
+
+Three full 9,500-spend verification runs took 11.50, 11.42, and 11.41 seconds.
+Peak verifier RSS was about 9.0 GiB, down from about 20.0 GiB. The proof remains
+731,250 bytes. A fresh 64-spend prove/verify round trip produced a 174,176-byte
+proof in 0.98 seconds and verified it in 0.17 seconds.
+
+Caching a complete circuit was considered but not used. Its topology depends
+on the block's SHRINCS metadata and Taproot paths, so it would only avoid work
+when verifying the same block again. A padded universal circuit would also
+increase proving work.
+
 ## Block-template updates
 
 Trace generation is cached by SHRINCS authorization. In a 64-spend probe, a
