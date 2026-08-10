@@ -17,7 +17,7 @@
         combinedSrc = pkgs.runCommand "flockroot-source" {} ''
           mkdir -p $out/shrincs-bip
           cp -r ${self} $out/shrincs-bip/flock
-          cp -r ${flock-secp.outPath} $out/flock-secp
+          cp -rL ${flock-secp.outPath} $out/flock-secp
           chmod -R u+w $out
         '';
       in {
