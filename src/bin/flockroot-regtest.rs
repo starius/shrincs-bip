@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use flockroot_shrincs::{
     BlockAuthorization, LigeritoProfile, ShrincsPublicKey,
     protocol::{pq_leaf, taproot_tree_root},
@@ -44,6 +44,25 @@ struct Args {
     spends: usize,
     #[arg(long, default_value_t = 22)]
     threads: usize,
+    #[arg(long, value_enum, default_value = "slim")]
+    profile: ProfileArg,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProfileArg {
+    Fast,
+    Slim,
+    Secure,
+}
+
+impl From<ProfileArg> for LigeritoProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Fast => Self::Fast,
+            ProfileArg::Slim => Self::Slim,
+            ProfileArg::Secure => Self::Secure,
+        }
+    }
 }
 
 struct Node {
@@ -514,7 +533,7 @@ fn main() -> Result<()> {
         serde_json::to_vec_pretty(&authorizations)?,
     )?;
     let prove_started = Instant::now();
-    let proof = prove_block_with_profile(&authorizations, LigeritoProfile::Slim)?;
+    let proof = prove_block_with_profile(&authorizations, args.profile.into())?;
     let proof_bytes = flockroot_shrincs::wire::encode(&proof)?;
     let prove_seconds = prove_started.elapsed().as_secs_f64();
     fs::write(artifacts.join("flockroot-proof.bin"), &proof_bytes)?;
@@ -659,6 +678,7 @@ fn main() -> Result<()> {
 
     let metrics = json!({
         "name": "Flockroot explicit tweaks, Rust regtest",
+        "flock_profile": format!("{:?}", args.profile).to_lowercase(),
         "key_path_spends": args.spends,
         "independent_shrincs_keys": args.spends + 1,
         "shrincs_key_depth": 1,

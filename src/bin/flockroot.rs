@@ -248,6 +248,7 @@ fn main() -> Result<()> {
                 authorizations + metadata + commitment + zerocheck + lincheck + wiring + pcs_open;
 
             println!("block_total={}", bytes.len());
+            println!("profile={:?}", proof.profile);
             println!("authorizations={authorizations}");
             println!("batches={}", proof.shrincs_proofs.len());
             println!("metadata={metadata}");

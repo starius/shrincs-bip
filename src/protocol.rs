@@ -46,6 +46,8 @@ pub struct BlockStatement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlockrootBlockProof {
     pub version: u8,
+    #[serde(with = "profile_wire")]
+    pub profile: LigeritoProfile,
     #[serde(with = "compact_authorizations")]
     pub authorizations: Vec<PublicAuthorization>,
     pub shrincs_proofs: Vec<BatchProof>,
@@ -59,6 +61,62 @@ impl FlockrootBlockProof {
             .map(|authorization| authorization.tap_path_order.len())
             .sum::<usize>();
         8 + 3 + self.authorizations.len() + bit_count.div_ceil(8)
+    }
+}
+
+mod profile_wire {
+    use flock_core::pcs::ligerito::LigeritoProfile;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        profile: &LigeritoProfile,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(match profile {
+            LigeritoProfile::Fast => 0,
+            LigeritoProfile::Slim => 1,
+            LigeritoProfile::Secure => 2,
+        })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LigeritoProfile, D::Error> {
+        match u8::deserialize(deserializer)? {
+            0 => Ok(LigeritoProfile::Fast),
+            1 => Ok(LigeritoProfile::Slim),
+            2 => Ok(LigeritoProfile::Secure),
+            value => Err(serde::de::Error::custom(format_args!(
+                "unsupported Flock profile {value}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_wire_tests {
+    use super::profile_wire;
+    use flock_core::pcs::ligerito::LigeritoProfile;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct EncodedProfile(#[serde(with = "profile_wire")] LigeritoProfile);
+
+    #[test]
+    fn profile_has_a_canonical_one_byte_encoding() {
+        for (profile, encoded) in [
+            (LigeritoProfile::Fast, 0),
+            (LigeritoProfile::Slim, 1),
+            (LigeritoProfile::Secure, 2),
+        ] {
+            let bytes = crate::wire::encode(&EncodedProfile(profile)).unwrap();
+            assert_eq!(bytes, [encoded]);
+            assert_eq!(
+                crate::wire::decode::<EncodedProfile>(&bytes).unwrap().0,
+                profile
+            );
+        }
+        assert!(crate::wire::decode::<EncodedProfile>(&[3]).is_err());
     }
 }
 
@@ -217,14 +275,15 @@ pub fn prove_block_with_profile(
         .map(|range| prove_committed_key_batch_with_profile(&statements[range], profile))
         .collect::<Result<Vec<_>>>()?;
     Ok(FlockrootBlockProof {
-        version: 8,
+        version: 9,
+        profile,
         authorizations: public,
         shrincs_proofs,
     })
 }
 
 pub fn verify_block(expected: &[BlockStatement], proof: &FlockrootBlockProof) -> Result<()> {
-    verify_block_with_profile(expected, proof, BLOCK_PROOF_PROFILE)
+    verify_block_with_profile(expected, proof, proof.profile)
 }
 
 pub fn verify_block_with_profile(
@@ -232,7 +291,8 @@ pub fn verify_block_with_profile(
     proof: &FlockrootBlockProof,
     profile: LigeritoProfile,
 ) -> Result<()> {
-    ensure!(proof.version == 8, "unsupported Flockroot proof version");
+    ensure!(proof.version == 9, "unsupported Flockroot proof version");
+    ensure!(proof.profile == profile, "Flockroot proof profile mismatch");
     ensure!(
         expected.len() == proof.authorizations.len(),
         "Flockroot statement count mismatch"
