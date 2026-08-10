@@ -270,10 +270,20 @@ pub fn prove_block_with_profile(
         Err(error) => return Err(error).context("read FLOCKROOT_MAX_BATCH_COMPRESSIONS"),
     };
     let ranges = partition_committed_key_batches(&statements, max_compressions_per_batch)?;
-    let shrincs_proofs = ranges
-        .into_iter()
-        .map(|range| prove_committed_key_batch_with_profile(&statements[range], profile))
-        .collect::<Result<Vec<_>>>()?;
+    let mut shrincs_proofs = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        shrincs_proofs.push(prove_committed_key_batch_with_profile(
+            &statements[range],
+            profile,
+        )?);
+        // Large Flock buffers are pooled. Do not retain one batch's capacity
+        // while constructing the next independent batch.
+        flock_core::scratch::clear();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
     Ok(FlockrootBlockProof {
         version: 9,
         profile,

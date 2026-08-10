@@ -226,24 +226,49 @@ fn main() -> Result<()> {
             let zerocheck = proof
                 .shrincs_proofs
                 .iter()
-                .map(|proof| encoded_size(&proof.zerocheck))
+                .map(|proof| {
+                    encoded_size(
+                        &proof
+                            .proof
+                            .boolean
+                            .as_ref()
+                            .expect("boolean proof")
+                            .zerocheck,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .sum::<usize>();
-            macro_rules! sum_size {
-                ($field:ident) => {
-                    proof
-                        .shrincs_proofs
-                        .iter()
-                        .map(|proof| encoded_size(&proof.$field))
-                        .collect::<Result<Vec<_>>>()?
-                        .into_iter()
-                        .sum::<usize>()
-                };
-            }
-            let lincheck = sum_size!(lincheck);
-            let wiring = sum_size!(wiring);
-            let pcs_open = sum_size!(pcs_open);
+            let lincheck = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| {
+                    encoded_size(
+                        &proof
+                            .proof
+                            .boolean
+                            .as_ref()
+                            .expect("boolean proof")
+                            .lincheck,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum::<usize>();
+            let wiring = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| encoded_size(&proof.proof.wiring))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum::<usize>();
+            let pcs_open = proof
+                .shrincs_proofs
+                .iter()
+                .map(|proof| encoded_size(&proof.proof.pcs_open))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .sum::<usize>();
             let components =
                 authorizations + metadata + commitment + zerocheck + lincheck + wiring + pcs_open;
 

@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod circuit_graph;
 pub mod cisa;
 pub mod ec_proof;
 pub mod ffi;
@@ -7,6 +8,7 @@ pub mod protocol;
 pub mod recoverable;
 pub mod shrincs;
 pub mod signer;
+#[cfg(test)]
 mod spill;
 pub mod trace;
 pub mod wire;

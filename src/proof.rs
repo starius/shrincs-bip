@@ -1,9 +1,8 @@
-use crate::bridge::BridgeSetup;
+use crate::circuit_graph::CircuitGraph;
 use crate::shrincs::{
     HASH_SIZE, SPHX_LAYER_COUNT, STATELESS_SIGNATURE_SIZE, ShrincsPublicKey, SignatureMetadata,
     StatefulSignature,
 };
-use crate::spill::{SpilledBytes, SpilledF128, SpilledProverData, SpilledWitness};
 use crate::trace::{
     CommittedTaprootOpening, TraceResult, WiringConstraint, build_stateful_committed_trace,
     build_stateful_trace, build_stateless_committed_trace, build_stateless_trace,
@@ -11,13 +10,11 @@ use crate::trace::{
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_core::field::F128;
-use flock_core::lincheck::LincheckProof;
 use flock_core::pcs::ligerito::LigeritoProfile;
-use flock_core::pcs::{
-    self, BatchOpeningProofLigerito, Commitment, DirectEqInd, PackedDirectClaim,
-    PackedDirectClaimRef, ProverData,
-};
-use flock_core::zerocheck::ZerocheckProof;
+use flock_core::pcs::{Commitment, PcsParams};
+use flock_core::proof::R1csProofCircuitLigerito;
+use flock_core::union::UnionInstance;
+use flock_prover::prover::UnionSlotProverInput;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-stateful-v2";
+const TRANSCRIPT_DOMAIN: &[u8] = b"flockroot-shrincs-circuit-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchStatement {
@@ -76,8 +73,8 @@ enum BatchMode {
 impl BatchMode {
     fn version(self) -> u8 {
         match self {
-            Self::PublicKey => 1,
-            Self::CommittedKey => 5,
+            Self::PublicKey => 3,
+            Self::CommittedKey => 7,
         }
     }
 
@@ -109,27 +106,18 @@ struct TraceCacheStats {
     misses: AtomicUsize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WiringProof {
     pub rounds: Vec<(F128, F128)>,
     pub z_at_point: F128,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 struct SparseWeights {
     len: usize,
     entries: Vec<(usize, F128)>,
-}
-
-enum RetainedPcs {
-    Memory(ProverData),
-    Spilled(SpilledProverData),
-    Recompute(PathBuf),
-}
-
-enum RetainedWitness {
-    Memory(Vec<F128>),
-    Spilled(SpilledWitness),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,10 +127,7 @@ pub struct BatchProof {
     pub metadata: Vec<SignatureMetadata>,
     pub compression_count: u32,
     pub commitment: Commitment,
-    pub zerocheck: ZerocheckProof,
-    pub lincheck: LincheckProof,
-    pub wiring: WiringProof,
-    pub pcs_open: BatchOpeningProofLigerito,
+    pub proof: R1csProofCircuitLigerito,
 }
 
 impl BatchProof {
@@ -420,6 +405,119 @@ pub(crate) fn partition_committed_key_batches(
 }
 
 fn prove_batch_inner(
+    inputs: &[BatchProverInput<'_>],
+    mode: BatchMode,
+    profile: LigeritoProfile,
+) -> Result<BatchProof> {
+    let prove_started = Instant::now();
+    let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
+    ensure!(!inputs.is_empty(), "empty SHRINCS batch");
+    let trace_started = Instant::now();
+    let trace_cache = std::env::var_os("FLOCKROOT_TRACE_CACHE_DIR").map(PathBuf::from);
+    if let Some(directory) = trace_cache.as_deref() {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("create trace cache {}", directory.display()))?;
+    }
+    let cache_stats = TraceCacheStats::default();
+    let traces = inputs
+        .par_iter()
+        .map(|input| load_or_build_trace(input, trace_cache.as_deref(), &cache_stats))
+        .collect::<Result<Vec<_>>>()?;
+    let (_, _, mut metadata) = combine_traces(&traces)?;
+    normalize_private_metadata(&mut metadata);
+    let graph = CircuitGraph::compile(&traces)?;
+    let compression_count: u32 = graph.compressions.len().try_into()?;
+    let union = UnionInstance::new(&graph.registry, graph.counts.clone());
+    let pcs_params = circuit_pcs_params(&union, profile);
+    let circuit = graph.circuit()?;
+    if timing {
+        eprintln!(
+            "flockroot circuit setup: {:.3}s, {} compressions, {} route gates, {} route types, dense m={}",
+            trace_started.elapsed().as_secs_f64(),
+            graph.compressions.len(),
+            graph.route_gate_count,
+            graph.r1cs.len() - 1,
+            union.dense_m(),
+        );
+        eprintln!(
+            "flockroot circuit digest: {}",
+            hex::encode(circuit.digest())
+        );
+        eprintln!(
+            "flockroot public digest: {}",
+            hex::encode(hash_f128(&graph.public))
+        );
+    }
+
+    let mut slots = Vec::with_capacity(graph.r1cs.len());
+    slots.push(UnionSlotProverInput::in_place(
+        |destination| {
+            flock_prover::r1cs_hashes::sha2::generate_witness_batch_major_partial_into(
+                &graph.compressions,
+                graph.registry.nu(),
+                destination,
+            )
+        },
+        graph.r1cs[0].csc_lincheck_circuit(),
+    ));
+    for route_type in 0..graph.r1cs.len() - 1 {
+        let graph_ref = &graph;
+        slots.push(UnionSlotProverInput::in_place(
+            move |destination| {
+                graph_ref.route_witness_into(route_type, graph_ref.registry.nu(), destination)
+            },
+            graph.r1cs[route_type + 1].csc_lincheck_circuit(),
+        ));
+    }
+    let public = inputs.iter().map(|input| input.public).collect::<Vec<_>>();
+    let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
+    bind_public_batch(&mut challenger, &public, &metadata, mode);
+    let (proof, commitment, _) = flock_prover::prover::prove_fast_ligerito_jagged_union_circuit(
+        &union,
+        &circuit,
+        &graph.public,
+        &pcs_params,
+        slots,
+        Vec::new(),
+        &mut challenger,
+    );
+    if timing {
+        eprintln!(
+            "flockroot total proof: {:.3}s",
+            prove_started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(BatchProof {
+        version: mode.version(),
+        metadata,
+        compression_count,
+        commitment,
+        proof,
+    })
+}
+
+fn circuit_pcs_params(union: &UnionInstance<'_>, profile: LigeritoProfile) -> PcsParams {
+    PcsParams {
+        m: union.dense_m(),
+        log_inv_rate: profile.log_inv_rate(),
+        log_batch_size: 6,
+        profile,
+        num_lanes: union.commit_lanes(6),
+        merkle_hash: Default::default(),
+    }
+}
+
+fn hash_f128(values: &[F128]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for value in values {
+        hasher.update(value.lo.to_le_bytes());
+        hasher.update(value.hi.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(any())]
+fn prove_batch_inner_old(
     inputs: &[BatchProverInput<'_>],
     mode: BatchMode,
     profile: LigeritoProfile,
@@ -935,6 +1033,123 @@ fn verify_batch_inner(
         inputs.len() == proof.metadata.len(),
         "statement/metadata count mismatch"
     );
+    let hidden_key = ShrincsPublicKey {
+        pk_seed: [0; 16],
+        sl_root: [0; 16],
+        sf_root: [0; 16],
+    };
+    let traces = inputs
+        .iter()
+        .zip(&proof.metadata)
+        .map(|(input, metadata)| {
+            match (input.taproot_opening, metadata) {
+                (Some(opening), SignatureMetadata::Stateful(metadata)) => {
+                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
+                    build_stateful_committed_trace(
+                        &hidden_key,
+                        CommittedTaprootOpening {
+                            internal_key: opening.internal_key,
+                            tap_tweak: opening.tap_tweak,
+                            tap_path: &tap_path,
+                            tap_path_order: opening.tap_path_order,
+                            bind_tap_tweak: true,
+                        },
+                        input.message,
+                        None,
+                        Some(metadata),
+                    )
+                }
+                (Some(opening), SignatureMetadata::Stateless(metadata)) => {
+                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
+                    build_stateless_committed_trace(
+                        &hidden_key,
+                        CommittedTaprootOpening {
+                            internal_key: opening.internal_key,
+                            tap_tweak: opening.tap_tweak,
+                            tap_path: &tap_path,
+                            tap_path_order: opening.tap_path_order,
+                            bind_tap_tweak: true,
+                        },
+                        input.message,
+                        None,
+                        Some(metadata),
+                    )
+                }
+                (None, SignatureMetadata::Stateful(metadata)) => build_stateful_trace(
+                    input.public_key.expect("public-key mode requires a key"),
+                    input.message,
+                    None,
+                    Some(metadata),
+                ),
+                (None, SignatureMetadata::Stateless(metadata)) => build_stateless_trace(
+                    input.public_key.expect("public-key mode requires a key"),
+                    input.message,
+                    None,
+                    Some(metadata),
+                ),
+            }
+            .context("rebuild public SHRINCS relation")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let graph = CircuitGraph::compile(&traces)?;
+    ensure!(
+        graph.compressions.len() == proof.compression_count as usize,
+        "compression count mismatch"
+    );
+    let union = UnionInstance::new(&graph.registry, graph.counts.clone());
+    let pcs_params = circuit_pcs_params(&union, profile);
+    ensure!(
+        crate::wire::encode(&proof.commitment.params)? == crate::wire::encode(&pcs_params)?,
+        "unexpected Flock PCS parameters"
+    );
+    let circuit = graph.circuit()?;
+    if std::env::var_os("FLOCKROOT_TIMING").is_some() {
+        eprintln!(
+            "flockroot verify circuit digest: {}",
+            hex::encode(circuit.digest())
+        );
+        eprintln!(
+            "flockroot verify public digest: {}",
+            hex::encode(hash_f128(&graph.public))
+        );
+    }
+    let circuits = graph
+        .r1cs
+        .iter()
+        .map(|r1cs| r1cs.csc_lincheck_circuit() as &dyn flock_core::lincheck::LincheckCircuit)
+        .collect::<Vec<_>>();
+    let mut challenger = FsChallenger::new(TRANSCRIPT_DOMAIN);
+    bind_public_batch(&mut challenger, inputs, &proof.metadata, mode);
+    flock_core::verifier::verify_ligerito_jagged_union_circuit(
+        &union,
+        &circuit,
+        &graph.public,
+        &circuits,
+        &proof.commitment,
+        &proof.proof,
+        &pcs_params,
+        &mut challenger,
+    )
+    .map_err(|error| anyhow::anyhow!("Flock circuit verification failed: {error:?}"))?;
+    Ok(())
+}
+
+#[cfg(any())]
+fn verify_batch_inner_old(
+    inputs: &[BatchPublicInput<'_>],
+    mode: BatchMode,
+    proof: &BatchProof,
+    profile: LigeritoProfile,
+) -> Result<()> {
+    ensure!(
+        proof.version == mode.version(),
+        "wrong proof relation version"
+    );
+    ensure!(!inputs.is_empty(), "empty SHRINCS batch");
+    ensure!(
+        inputs.len() == proof.metadata.len(),
+        "statement/metadata count mismatch"
+    );
 
     let hidden_key = ShrincsPublicKey {
         pk_seed: [0; 16],
@@ -1140,6 +1355,7 @@ fn bind_public_batch(
     }
 }
 
+#[cfg(test)]
 fn build_wiring_weights(
     word_count: usize,
     constraints: &[WiringConstraint],
@@ -1198,6 +1414,7 @@ fn build_wiring_weights(
     ))
 }
 
+#[cfg(test)]
 fn prove_wiring(
     mut weights: SparseWeights,
     mut witness: Vec<F128>,
@@ -1263,6 +1480,7 @@ fn prove_wiring(
     )
 }
 
+#[cfg(test)]
 fn verify_wiring(
     proof: &WiringProof,
     weights: SparseWeights,
@@ -1297,6 +1515,7 @@ fn verify_wiring(
     Ok(point)
 }
 
+#[cfg(test)]
 fn pair_sparse_weights(weights: &SparseWeights) -> Vec<(usize, F128, F128)> {
     let half = weights.len / 2;
     let split = weights.entries.partition_point(|entry| entry.0 < half);
@@ -1332,6 +1551,7 @@ fn pair_sparse_weights(weights: &SparseWeights) -> Vec<(usize, F128, F128)> {
     pairs
 }
 
+#[cfg(test)]
 fn evaluate_sparse_mle(mut weights: SparseWeights, point: &[F128]) -> F128 {
     assert_eq!(weights.len, 1usize << point.len());
     for &r in point.iter().rev() {
@@ -1352,6 +1572,7 @@ fn evaluate_sparse_mle(mut weights: SparseWeights, point: &[F128]) -> F128 {
         .unwrap_or(F128::ZERO)
 }
 
+#[cfg(any())]
 fn quirky_outer(point: &flock_core::lincheck::QuirkyPoint) -> Vec<F128> {
     let mut outer = Vec::with_capacity(point.x_inner_rest.len() + point.x_outer.len());
     outer.extend_from_slice(&point.x_inner_rest);
