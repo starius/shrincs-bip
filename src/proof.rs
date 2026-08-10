@@ -4,8 +4,9 @@ use crate::shrincs::{
     StatefulSignature,
 };
 use crate::trace::{
-    CommittedTaprootOpening, TraceResult, WiringConstraint, build_stateful_committed_trace,
-    build_stateful_trace, build_stateless_committed_trace, build_stateless_trace,
+    CommittedTaprootOpening, TraceResult, WiringConstraint, WiringConstraintKind,
+    build_stateful_committed_trace, build_stateful_trace, build_stateless_committed_trace,
+    build_stateless_trace,
 };
 use anyhow::{Context, Result, ensure};
 use flock_core::challenger::{Challenger, FsChallenger};
@@ -425,7 +426,7 @@ fn prove_batch_inner(
         .collect::<Result<Vec<_>>>()?;
     let (_, _, mut metadata) = combine_traces(&traces)?;
     normalize_private_metadata(&mut metadata);
-    let graph = CircuitGraph::compile(&traces)?;
+    let graph = CircuitGraph::compile(traces)?;
     let compression_count: u32 = graph.compressions.len().try_into()?;
     let union = UnionInstance::new(&graph.registry, graph.counts.clone());
     let pcs_params = circuit_pcs_params(&union, profile);
@@ -951,7 +952,7 @@ fn trace_cache_key(input: &BatchProverInput<'_>) -> [u8; 32] {
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"flockroot-trace-cache-v1");
+    hasher.update(b"flockroot-trace-cache-v2");
     add(&mut hasher, &input.public_key.to_bytes());
     add(&mut hasher, input.public.message);
     add(&mut hasher, &input.signature.bytes);
@@ -1099,9 +1100,10 @@ fn verify_batch_inner(
             "flockroot verify trace reconstruction: {:.3}s",
             phase.elapsed().as_secs_f64()
         );
+        log_process_memory("after trace reconstruction");
     }
     let phase = Instant::now();
-    let graph = CircuitGraph::compile(&traces)?;
+    let graph = CircuitGraph::compile(traces)?;
     if timing {
         eprintln!(
             "flockroot verify graph compilation: {:.3}s, {} compressions, {} route gates, {} route types",
@@ -1110,19 +1112,20 @@ fn verify_batch_inner(
             graph.route_gate_count,
             graph.r1cs.len() - 1,
         );
+        log_process_memory("after graph compilation");
     }
     ensure!(
         graph.compressions.len() == proof.compression_count as usize,
         "compression count mismatch"
     );
     let phase = Instant::now();
+    let graph = graph.into_verifier()?;
     let union = UnionInstance::new(&graph.registry, graph.counts.clone());
     let pcs_params = circuit_pcs_params(&union, profile);
     ensure!(
         crate::wire::encode(&proof.commitment.params)? == crate::wire::encode(&pcs_params)?,
         "unexpected Flock PCS parameters"
     );
-    let circuit = graph.circuit()?;
     if timing {
         eprintln!(
             "flockroot verify circuit setup: {:.3}s, dense m={}",
@@ -1131,12 +1134,13 @@ fn verify_batch_inner(
         );
         eprintln!(
             "flockroot verify circuit digest: {}",
-            hex::encode(circuit.digest())
+            hex::encode(graph.circuit.digest())
         );
         eprintln!(
             "flockroot verify public digest: {}",
             hex::encode(hash_f128(&graph.public))
         );
+        log_process_memory("after circuit setup");
     }
     let phase = Instant::now();
     let circuits = graph
@@ -1155,7 +1159,7 @@ fn verify_batch_inner(
     let phase = Instant::now();
     flock_core::verifier::verify_ligerito_jagged_union_circuit(
         &union,
-        &circuit,
+        &graph.circuit,
         &graph.public,
         &circuits,
         &proof.commitment,
@@ -1169,12 +1173,31 @@ fn verify_batch_inner(
             "flockroot cryptographic verification: {:.3}s",
             phase.elapsed().as_secs_f64()
         );
+        log_process_memory("after cryptographic verification");
         eprintln!(
             "flockroot total verification: {:.3}s",
             verify_started.elapsed().as_secs_f64()
         );
     }
     Ok(())
+}
+
+fn log_process_memory(label: &str) {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let value = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+                .unwrap_or("unknown")
+        };
+        eprintln!(
+            "flockroot verify memory {label}: rss={}, peak={}",
+            value("VmRSS:"),
+            value("VmHWM:"),
+        );
+    }
 }
 
 #[cfg(any())]
@@ -1350,10 +1373,10 @@ fn offset_constraint(constraint: WiringConstraint, offset: u32) -> WiringConstra
         position.compression += offset;
         position
     };
-    match constraint {
-        WiringConstraint::Equal(a, b) => WiringConstraint::Equal(shift(a), shift(b)),
-        WiringConstraint::Constant(position, value) => {
-            WiringConstraint::Constant(shift(position), value)
+    match constraint.kind() {
+        WiringConstraintKind::Equal(a, b) => WiringConstraint::equal(shift(a), shift(b)),
+        WiringConstraintKind::Constant(position, value) => {
+            WiringConstraint::constant(shift(position), value)
         }
     }
 }
@@ -1412,8 +1435,8 @@ fn build_wiring_weights(
     let mut target = F128::ZERO;
     let mut coefficient = F128::ONE;
     for constraint in constraints {
-        match *constraint {
-            WiringConstraint::Equal(a, b) => {
+        match constraint.kind() {
+            WiringConstraintKind::Equal(a, b) => {
                 let a = a.word_index();
                 let b = b.word_index();
                 ensure!(
@@ -1423,7 +1446,7 @@ fn build_wiring_weights(
                 raw.push((a, coefficient));
                 raw.push((b, coefficient));
             }
-            WiringConstraint::Constant(position, value) => {
+            WiringConstraintKind::Constant(position, value) => {
                 let position = position.word_index();
                 ensure!(position < word_count, "constant position out of range");
                 raw.push((position, coefficient));

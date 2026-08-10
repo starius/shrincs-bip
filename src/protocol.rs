@@ -360,24 +360,37 @@ pub fn verify_block_with_profile(
         offset == statements.len(),
         "missing Flockroot proof statements"
     );
-    batches.par_iter().enumerate().try_for_each(
-        |(batch, &(start, end, shrincs_proof))| -> Result<()> {
-            let phase = std::time::Instant::now();
-            verify_committed_key_batch_with_profile(
-                &statements[start..end],
-                shrincs_proof,
-                profile,
-            )?;
-            if timing {
-                eprintln!(
-                    "flockroot verify batch {batch}: {:.3}s ({} statements)",
-                    phase.elapsed().as_secs_f64(),
-                    end - start,
-                );
+    let verify_one = |batch: usize,
+                      start: usize,
+                      end: usize,
+                      shrincs_proof: &BatchProof|
+     -> Result<()> {
+        let phase = std::time::Instant::now();
+        verify_committed_key_batch_with_profile(&statements[start..end], shrincs_proof, profile)?;
+        if timing {
+            eprintln!(
+                "flockroot verify batch {batch}: {:.3}s ({} statements)",
+                phase.elapsed().as_secs_f64(),
+                end - start,
+            );
+        }
+        Ok(())
+    };
+    if std::env::var_os("FLOCKROOT_VERIFY_PARALLEL_BATCHES").is_some() {
+        batches
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(batch, &(start, end, proof))| verify_one(batch, start, end, proof))?;
+    } else {
+        for (batch, &(start, end, proof)) in batches.iter().enumerate() {
+            verify_one(batch, start, end, proof)?;
+            flock_core::scratch::clear();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            unsafe {
+                libc::malloc_trim(0);
             }
-            Ok(())
-        },
-    )?;
+        }
+    }
     if timing {
         eprintln!(
             "flockroot verify block total: {:.3}s",

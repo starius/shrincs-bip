@@ -1,4 +1,6 @@
-use crate::trace::{BridgePosition, BridgeRegion, Compression, TraceResult, WiringConstraint};
+use crate::trace::{
+    BridgePosition, BridgeRegion, Compression, TraceResult, WiringConstraint, WiringConstraintKind,
+};
 use anyhow::{Context, Result, ensure};
 use flock_core::circuit::{Cell, Circuit};
 use flock_core::field::F128;
@@ -56,14 +58,20 @@ pub struct CircuitGraph {
     pub route_gate_count: usize,
 }
 
+pub struct VerifierCircuitGraph {
+    pub registry: Registry,
+    pub r1cs: Vec<BlockR1cs>,
+    pub counts: Vec<usize>,
+    pub public: Vec<F128>,
+    pub circuit: Circuit,
+    pub compression_count: usize,
+    pub route_gate_count: usize,
+}
+
 impl CircuitGraph {
-    pub fn compile(traces: &[TraceResult]) -> Result<Self> {
+    pub fn compile(traces: Vec<TraceResult>) -> Result<Self> {
         let compression_count = traces.iter().map(|trace| trace.compressions.len()).sum();
-        let mut compressions = Vec::with_capacity(compression_count);
-        for trace in traces {
-            compressions.extend_from_slice(&trace.compressions);
-        }
-        compile_graph(compressions, traces)
+        compile_graph(traces, compression_count)
     }
 
     pub fn circuit(&self) -> Result<Circuit> {
@@ -74,6 +82,35 @@ impl CircuitGraph {
             self.wires.clone(),
         )
         .map_err(|error| anyhow::anyhow!("invalid SHA routing circuit: {error:?}"))
+    }
+
+    pub fn into_verifier(self) -> Result<VerifierCircuitGraph> {
+        let Self {
+            compressions,
+            registry,
+            r1cs,
+            counts,
+            public,
+            wires,
+            route_rows,
+            route_inputs,
+            route_gate_count,
+        } = self;
+        let compression_count = compressions.len();
+        drop(compressions);
+        drop(route_rows);
+        drop(route_inputs);
+        let circuit = Circuit::new(&registry, counts.clone(), public.len(), wires)
+            .map_err(|error| anyhow::anyhow!("invalid SHA routing circuit: {error:?}"))?;
+        Ok(VerifierCircuitGraph {
+            registry,
+            r1cs,
+            counts,
+            public,
+            circuit,
+            compression_count,
+            route_gate_count,
+        })
     }
 
     pub fn route_witness(
@@ -160,16 +197,18 @@ impl CircuitGraph {
     }
 }
 
-fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Result<CircuitGraph> {
-    ensure!(!compressions.is_empty(), "empty compression graph");
+fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<CircuitGraph> {
+    ensure!(compression_count != 0, "empty compression graph");
     let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
     let mut phase = Instant::now();
+    let mut compressions = Vec::with_capacity(compression_count);
     let mut public = Vec::<F128>::new();
     let mut direct_edges = Vec::<(Endpoint, Endpoint)>::new();
     let mut route_specs = Vec::<(RouteTemplate, RouteInvocation)>::new();
     let mut route_inputs = Vec::<RouteInput>::new();
     let mut compression_offset = 0u32;
     for trace in traces {
+        let trace_compression_count = trace.compressions.len();
         // Output bindings are added after a hash graph has been built. Keep
         // this small late set aside, then merge it with the already ordered
         // input-word constraints to preserve the canonical ShaWord order.
@@ -236,8 +275,9 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
                 &mut route_inputs,
             )?;
         }
+        compressions.extend(trace.compressions);
         compression_offset = compression_offset
-            .checked_add(trace.compressions.len().try_into()?)
+            .checked_add(trace_compression_count.try_into()?)
             .context("compression offset overflow")?;
     }
     if timing {
@@ -248,6 +288,7 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
             direct_edges.len(),
             public.len(),
         );
+        log_graph_memory("destinations");
     }
 
     phase = Instant::now();
@@ -275,6 +316,7 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
             phase.elapsed().as_secs_f64(),
             templates.len(),
         );
+        log_graph_memory("route grouping");
     }
 
     phase = Instant::now();
@@ -315,6 +357,7 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
             "  graph relation setup: {:.3}s",
             phase.elapsed().as_secs_f64()
         );
+        log_graph_memory("relation setup");
     }
 
     phase = Instant::now();
@@ -371,16 +414,43 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
         endpoint_root(&mut endpoint_parent, index);
     }
     let mut root_group = vec![u32::MAX; endpoint_parent.len()];
-    let mut endpoint_groups = Vec::<Vec<Cell>>::new();
+    let mut group_sizes = Vec::<usize>::new();
     for &index in &active_endpoints {
         let root = endpoint_parent[index as usize] as usize;
         let group = if root_group[root] == u32::MAX {
-            root_group[root] = endpoint_groups.len().try_into()?;
-            endpoint_groups.push(Vec::new());
-            endpoint_groups.len() - 1
+            root_group[root] = group_sizes.len().try_into()?;
+            group_sizes.push(0);
+            group_sizes.len() - 1
         } else {
             root_group[root] as usize
         };
+        group_sizes[group] += 1;
+    }
+    for rows in &route_rows {
+        for invocation in rows {
+            for input in invocation_inputs(&route_inputs, invocation) {
+                let Some(source) = route_source(input) else {
+                    continue;
+                };
+                let source_id = endpoint_index(source, sha_endpoint_count);
+                let root = endpoint_parent[source_id] as usize;
+                group_sizes[root_group[root] as usize] += 1;
+            }
+            let destination = Endpoint::Sha(invocation.output);
+            let destination_id = endpoint_index(destination, sha_endpoint_count);
+            if endpoint_parent[destination_id] != u32::MAX {
+                let root = endpoint_parent[destination_id] as usize;
+                group_sizes[root_group[root] as usize] += 1;
+            }
+        }
+    }
+    let mut endpoint_groups = group_sizes
+        .into_iter()
+        .map(Vec::with_capacity)
+        .collect::<Vec<Vec<Cell>>>();
+    for &index in &active_endpoints {
+        let root = endpoint_parent[index as usize] as usize;
+        let group = root_group[root] as usize;
         endpoint_groups[group].push(endpoint_cell(
             endpoint_from_index(index, sha_endpoint_count),
             &public_cell,
@@ -422,6 +492,7 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
             wires.len(),
             active_endpoints.len(),
         );
+        log_graph_memory("wiring");
     }
     let route_gate_count = route_rows.iter().map(Vec::len).sum();
     Ok(CircuitGraph {
@@ -435,6 +506,18 @@ fn compile_graph(compressions: Vec<Compression>, traces: &[TraceResult]) -> Resu
         route_inputs,
         route_gate_count,
     })
+}
+
+fn log_graph_memory(label: &str) {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let rss = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .map(str::trim)
+            .unwrap_or("unknown");
+        eprintln!("  graph memory {label}: rss={rss}");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -747,8 +830,8 @@ fn constraint_binding(
     constraint: &WiringConstraint,
     compression_offset: u32,
 ) -> (ShaWord, u8, ByteBinding) {
-    match *constraint {
-        WiringConstraint::Equal(source, destination) => {
+    match constraint.kind() {
+        WiringConstraintKind::Equal(source, destination) => {
             let (source_word, source_byte) = stock_position_with_offset(source, compression_offset);
             let (destination_word, destination_byte) =
                 stock_position_with_offset(destination, compression_offset);
@@ -758,7 +841,7 @@ fn constraint_binding(
                 ByteBinding::Source(source_word, source_byte),
             )
         }
-        WiringConstraint::Constant(position, value) => {
+        WiringConstraintKind::Constant(position, value) => {
             let (word, byte) = stock_position_with_offset(position, compression_offset);
             (word, byte, ByteBinding::Constant(value))
         }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use flockroot_shrincs::shrincs::STATELESS_SIGNATURE_SIZE;
 use flockroot_shrincs::trace::{
-    BridgePosition, BridgeRegion, CommittedTaprootOpening, TraceResult, WiringConstraint,
+    BridgePosition, BridgeRegion, CommittedTaprootOpening, TraceResult, WiringConstraintKind,
     build_stateful_committed_trace, build_stateless_committed_trace,
 };
 use flockroot_shrincs::{
@@ -86,8 +86,8 @@ fn analyze(trace: &TraceResult) {
     let mut constant_bytes = 0usize;
 
     for constraint in &trace.constraints {
-        match *constraint {
-            WiringConstraint::Equal(source, destination) => {
+        match constraint.kind() {
+            WiringConstraintKind::Equal(source, destination) => {
                 equal_bytes += 1;
                 let source_local = local_byte(source);
                 let destination_local = local_byte(destination);
@@ -96,7 +96,7 @@ fn analyze(trace: &TraceResult) {
                     .or_default()
                     .push((source_local.byte, destination_local.byte));
             }
-            WiringConstraint::Constant(position, value) => {
+            WiringConstraintKind::Constant(position, value) => {
                 constant_bytes += 1;
                 constants
                     .entry(word_position(position))

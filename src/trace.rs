@@ -46,10 +46,76 @@ impl BridgePosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WiringConstraint {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WiringConstraint {
+    position: u32,
+    source: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WiringConstraintKind {
     Equal(BridgePosition, BridgePosition),
     Constant(BridgePosition, u8),
+}
+
+impl WiringConstraint {
+    const CONSTANT_REGION: u32 = 3;
+
+    pub fn equal(source: BridgePosition, destination: BridgePosition) -> Self {
+        Self {
+            position: pack_position(destination),
+            source: pack_position(source),
+        }
+    }
+
+    pub fn constant(position: BridgePosition, value: u8) -> Self {
+        Self {
+            position: pack_position(position),
+            source: (Self::CONSTANT_REGION << 6) | (u32::from(value) << 8),
+        }
+    }
+
+    pub fn kind(self) -> WiringConstraintKind {
+        if (self.source >> 6) & 3 == Self::CONSTANT_REGION {
+            WiringConstraintKind::Constant(
+                unpack_position(self.position),
+                ((self.source >> 8) & 0xff) as u8,
+            )
+        } else {
+            WiringConstraintKind::Equal(
+                unpack_position(self.source),
+                unpack_position(self.position),
+            )
+        }
+    }
+}
+
+fn pack_position(position: BridgePosition) -> u32 {
+    assert!(
+        position.compression < 1 << 24,
+        "compression index does not fit"
+    );
+    assert!(position.byte < 64, "bridge byte does not fit");
+    let region = match position.region {
+        BridgeRegion::Message => 0,
+        BridgeRegion::HashInput => 1,
+        BridgeRegion::HashOutput => 2,
+    };
+    (position.compression << 8) | (region << 6) | u32::from(position.byte)
+}
+
+fn unpack_position(position: u32) -> BridgePosition {
+    let region = match (position >> 6) & 3 {
+        0 => BridgeRegion::Message,
+        1 => BridgeRegion::HashInput,
+        2 => BridgeRegion::HashOutput,
+        _ => unreachable!("invalid packed bridge region"),
+    };
+    BridgePosition {
+        compression: position >> 8,
+        region,
+        byte: (position & 63) as u8,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,15 +193,15 @@ impl TraceBuilder {
 
     fn add_origin_constraint(&mut self, at: BridgePosition, origin: &Origin) {
         match *origin {
-            Origin::Constant(value) => self.constraints.push(WiringConstraint::Constant(at, value)),
+            Origin::Constant(value) => self.constraints.push(WiringConstraint::constant(at, value)),
             Origin::Private(id) => {
                 if let Some(first) = self.private_origins.get(&id).copied() {
-                    self.constraints.push(WiringConstraint::Equal(first, at));
+                    self.constraints.push(WiringConstraint::equal(first, at));
                 } else {
                     self.private_origins.insert(id, at);
                 }
             }
-            Origin::Digest(source) => self.constraints.push(WiringConstraint::Equal(source, at)),
+            Origin::Digest(source) => self.constraints.push(WiringConstraint::equal(source, at)),
         }
     }
 
@@ -239,7 +305,7 @@ impl TraceBuilder {
                 panic!("hash output must have a digest origin");
             };
             self.constraints
-                .push(WiringConstraint::Constant(position, value));
+                .push(WiringConstraint::constant(position, value));
         }
     }
 
@@ -729,4 +795,32 @@ fn bytes_to_words8(bytes: &[u8; 32]) -> [u32; 8] {
 
 fn bytes_to_words16(bytes: &[u8; 64]) -> [u32; 16] {
     std::array::from_fn(|i| u32::from_be_bytes(bytes[4 * i..4 * (i + 1)].try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod wiring_constraint_tests {
+    use super::*;
+
+    #[test]
+    fn packed_constraints_roundtrip() {
+        assert_eq!(std::mem::size_of::<WiringConstraint>(), 8);
+        let source = BridgePosition {
+            compression: (1 << 24) - 1,
+            region: BridgeRegion::Message,
+            byte: 63,
+        };
+        let destination = BridgePosition {
+            compression: 123,
+            region: BridgeRegion::HashOutput,
+            byte: 31,
+        };
+        assert_eq!(
+            WiringConstraint::equal(source, destination).kind(),
+            WiringConstraintKind::Equal(source, destination)
+        );
+        assert_eq!(
+            WiringConstraint::constant(destination, 0xff).kind(),
+            WiringConstraintKind::Constant(destination, 0xff)
+        );
+    }
 }
