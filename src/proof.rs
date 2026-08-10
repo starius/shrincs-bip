@@ -430,7 +430,7 @@ fn prove_batch_inner(
     let compression_count: u32 = graph.compressions.len().try_into()?;
     let union = UnionInstance::new(&graph.registry, graph.counts.clone());
     let pcs_params = circuit_pcs_params(&union, profile);
-    let circuit = graph.circuit()?;
+    let circuit = graph.circuit();
     if timing {
         eprintln!(
             "flockroot circuit setup: {:.3}s, {} compressions, {} route gates, {} route types, dense m={}",
@@ -475,7 +475,7 @@ fn prove_batch_inner(
     bind_public_batch(&mut challenger, &public, &metadata, mode);
     let (proof, commitment, _) = flock_prover::prover::prove_fast_ligerito_jagged_union_circuit(
         &union,
-        &circuit,
+        circuit,
         &graph.public,
         &pcs_params,
         slots,
@@ -1042,71 +1042,74 @@ fn verify_batch_inner(
         sf_root: [0; 16],
     };
     let phase = Instant::now();
-    let traces = inputs
-        .par_iter()
-        .zip(&proof.metadata)
-        .map(|(input, metadata)| {
-            match (input.taproot_opening, metadata) {
-                (Some(opening), SignatureMetadata::Stateful(metadata)) => {
-                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
-                    build_stateful_committed_trace(
-                        &hidden_key,
-                        CommittedTaprootOpening {
-                            internal_key: opening.internal_key,
-                            tap_tweak: opening.tap_tweak,
-                            tap_path: &tap_path,
-                            tap_path_order: opening.tap_path_order,
-                            bind_tap_tweak: true,
-                        },
-                        input.message,
-                        None,
-                        Some(metadata),
-                    )
-                }
-                (Some(opening), SignatureMetadata::Stateless(metadata)) => {
-                    let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
-                    build_stateless_committed_trace(
-                        &hidden_key,
-                        CommittedTaprootOpening {
-                            internal_key: opening.internal_key,
-                            tap_tweak: opening.tap_tweak,
-                            tap_path: &tap_path,
-                            tap_path_order: opening.tap_path_order,
-                            bind_tap_tweak: true,
-                        },
-                        input.message,
-                        None,
-                        Some(metadata),
-                    )
-                }
-                (None, SignatureMetadata::Stateful(metadata)) => build_stateful_trace(
-                    input.public_key.expect("public-key mode requires a key"),
+    let build_trace = |input: &BatchPublicInput<'_>, metadata: &SignatureMetadata| {
+        match (input.taproot_opening, metadata) {
+            (Some(opening), SignatureMetadata::Stateful(metadata)) => {
+                let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
+                build_stateful_committed_trace(
+                    &hidden_key,
+                    CommittedTaprootOpening {
+                        internal_key: opening.internal_key,
+                        tap_tweak: opening.tap_tweak,
+                        tap_path: &tap_path,
+                        tap_path_order: opening.tap_path_order,
+                        bind_tap_tweak: true,
+                    },
                     input.message,
                     None,
                     Some(metadata),
-                ),
-                (None, SignatureMetadata::Stateless(metadata)) => build_stateless_trace(
-                    input.public_key.expect("public-key mode requires a key"),
-                    input.message,
-                    None,
-                    Some(metadata),
-                ),
+                )
             }
-            .context("rebuild public SHRINCS relation")
-        })
-        .collect::<Result<Vec<_>>>()?;
+            (Some(opening), SignatureMetadata::Stateless(metadata)) => {
+                let tap_path = vec![[0; 32]; opening.tap_path_order.len()];
+                build_stateless_committed_trace(
+                    &hidden_key,
+                    CommittedTaprootOpening {
+                        internal_key: opening.internal_key,
+                        tap_tweak: opening.tap_tweak,
+                        tap_path: &tap_path,
+                        tap_path_order: opening.tap_path_order,
+                        bind_tap_tweak: true,
+                    },
+                    input.message,
+                    None,
+                    Some(metadata),
+                )
+            }
+            (None, SignatureMetadata::Stateful(metadata)) => build_stateful_trace(
+                input.public_key.expect("public-key mode requires a key"),
+                input.message,
+                None,
+                Some(metadata),
+            ),
+            (None, SignatureMetadata::Stateless(metadata)) => build_stateless_trace(
+                input.public_key.expect("public-key mode requires a key"),
+                input.message,
+                None,
+                Some(metadata),
+            ),
+        }
+        .context("rebuild public SHRINCS relation")
+    };
+    let trace_chunk = std::env::var("FLOCKROOT_VERIFY_TRACE_CHUNK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value != 0)
+        .unwrap_or(256);
+    let traces = inputs
+        .chunks(trace_chunk)
+        .zip(proof.metadata.chunks(trace_chunk))
+        .flat_map(|(input_chunk, metadata_chunk)| {
+            input_chunk
+                .par_iter()
+                .zip(metadata_chunk)
+                .map(|(input, metadata)| build_trace(input, metadata))
+                .collect::<Vec<Result<TraceResult>>>()
+        });
+    let graph = CircuitGraph::compile_streaming(traces, proof.compression_count as usize)?;
     if timing {
         eprintln!(
-            "flockroot verify trace reconstruction: {:.3}s",
-            phase.elapsed().as_secs_f64()
-        );
-        log_process_memory("after trace reconstruction");
-    }
-    let phase = Instant::now();
-    let graph = CircuitGraph::compile(traces)?;
-    if timing {
-        eprintln!(
-            "flockroot verify graph compilation: {:.3}s, {} compressions, {} route gates, {} route types",
+            "flockroot verify streaming trace and graph compilation: {:.3}s, {} compressions, {} route gates, {} route types",
             phase.elapsed().as_secs_f64(),
             graph.compressions.len(),
             graph.route_gate_count,

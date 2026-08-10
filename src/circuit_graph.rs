@@ -2,7 +2,7 @@ use crate::trace::{
     BridgePosition, BridgeRegion, Compression, TraceResult, WiringConstraint, WiringConstraintKind,
 };
 use anyhow::{Context, Result, ensure};
-use flock_core::circuit::{Cell, Circuit};
+use flock_core::circuit::{Cell, Circuit, WireClasses};
 use flock_core::field::F128;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use flock_core::schedule::{IoWord, Registry, TableType};
@@ -31,12 +31,10 @@ struct RouteTemplate {
     lanes: [u8; 16],
 }
 
-#[derive(Clone, Debug)]
-enum RouteInput {
-    Sha(ShaWord),
-    Public(usize),
-    PrivatePassthrough(ShaWord),
-}
+const PRIVATE_ROUTE_INPUT: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug)]
+struct RouteInput(u32);
 
 #[derive(Clone, Debug)]
 struct RouteInvocation {
@@ -52,7 +50,7 @@ pub struct CircuitGraph {
     pub r1cs: Vec<BlockR1cs>,
     pub counts: Vec<usize>,
     pub public: Vec<F128>,
-    wires: Vec<Vec<Cell>>,
+    circuit: Circuit,
     route_rows: Vec<Vec<RouteInvocation>>,
     route_inputs: Vec<RouteInput>,
     pub route_gate_count: usize,
@@ -71,17 +69,21 @@ pub struct VerifierCircuitGraph {
 impl CircuitGraph {
     pub fn compile(traces: Vec<TraceResult>) -> Result<Self> {
         let compression_count = traces.iter().map(|trace| trace.compressions.len()).sum();
+        compile_graph(
+            traces.into_iter().map(Ok::<_, anyhow::Error>),
+            compression_count,
+        )
+    }
+
+    pub fn compile_streaming<I>(traces: I, compression_count: usize) -> Result<Self>
+    where
+        I: IntoIterator<Item = Result<TraceResult>>,
+    {
         compile_graph(traces, compression_count)
     }
 
-    pub fn circuit(&self) -> Result<Circuit> {
-        Circuit::new(
-            &self.registry,
-            self.counts.clone(),
-            self.public.len(),
-            self.wires.clone(),
-        )
-        .map_err(|error| anyhow::anyhow!("invalid SHA routing circuit: {error:?}"))
+    pub fn circuit(&self) -> &Circuit {
+        &self.circuit
     }
 
     pub fn into_verifier(self) -> Result<VerifierCircuitGraph> {
@@ -91,7 +93,7 @@ impl CircuitGraph {
             r1cs,
             counts,
             public,
-            wires,
+            circuit,
             route_rows,
             route_inputs,
             route_gate_count,
@@ -100,8 +102,6 @@ impl CircuitGraph {
         drop(compressions);
         drop(route_rows);
         drop(route_inputs);
-        let circuit = Circuit::new(&registry, counts.clone(), public.len(), wires)
-            .map_err(|error| anyhow::anyhow!("invalid SHA routing circuit: {error:?}"))?;
         Ok(VerifierCircuitGraph {
             registry,
             r1cs,
@@ -188,26 +188,43 @@ impl CircuitGraph {
     }
 
     fn route_input_value(&self, input: &RouteInput) -> F128 {
-        match input {
-            RouteInput::Sha(word) | RouteInput::PrivatePassthrough(word) => {
-                sha_word_value(&self.compressions, *word)
-            }
-            RouteInput::Public(index) => self.public[*index],
+        let sha_endpoint_count = self.compressions.len() * 8;
+        let endpoint = (input.0 & !PRIVATE_ROUTE_INPUT) as usize;
+        if endpoint < sha_endpoint_count {
+            let Endpoint::Sha(word) = endpoint_from_index(endpoint as u32, sha_endpoint_count)
+            else {
+                unreachable!()
+            };
+            sha_word_value(&self.compressions, word)
+        } else {
+            self.public[endpoint - sha_endpoint_count]
         }
     }
 }
 
-fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<CircuitGraph> {
+fn compile_graph<I>(traces: I, compression_count: usize) -> Result<CircuitGraph>
+where
+    I: IntoIterator<Item = Result<TraceResult>>,
+{
     ensure!(compression_count != 0, "empty compression graph");
     let timing = std::env::var_os("FLOCKROOT_TIMING").is_some();
     let mut phase = Instant::now();
     let mut compressions = Vec::with_capacity(compression_count);
     let mut public = Vec::<F128>::new();
-    let mut direct_edges = Vec::<(Endpoint, Endpoint)>::new();
+    let mut public_indices = HashMap::<F128, usize>::new();
+    let sha_endpoint_count = compression_count
+        .checked_mul(8)
+        .context("SHA endpoint count overflow")?;
+    ensure!(
+        sha_endpoint_count < PRIVATE_ROUTE_INPUT as usize,
+        "too many SHA endpoints"
+    );
+    let mut direct_edges = Vec::<(u32, u32)>::new();
     let mut route_specs = Vec::<(RouteTemplate, RouteInvocation)>::new();
     let mut route_inputs = Vec::<RouteInput>::new();
     let mut compression_offset = 0u32;
     for trace in traces {
+        let trace = trace?;
         let trace_compression_count = trace.compressions.len();
         // Output bindings are added after a hash graph has been built. Keep
         // this small late set aside, then merge it with the already ordered
@@ -242,9 +259,11 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
                     lanes,
                     &mut late,
                     &mut public,
+                    &mut public_indices,
                     &mut direct_edges,
                     &mut route_specs,
                     &mut route_inputs,
+                    sha_endpoint_count,
                 )?;
             }
             let (word, lanes) = current.get_or_insert((destination, [None; 16]));
@@ -260,9 +279,11 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
                 lanes,
                 &mut late,
                 &mut public,
+                &mut public_indices,
                 &mut direct_edges,
                 &mut route_specs,
                 &mut route_inputs,
+                sha_endpoint_count,
             )?;
         }
         for (word, lanes) in late {
@@ -270,9 +291,11 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
                 word,
                 lanes,
                 &mut public,
+                &mut public_indices,
                 &mut direct_edges,
                 &mut route_specs,
                 &mut route_inputs,
+                sha_endpoint_count,
             )?;
         }
         compressions.extend(trace.compressions);
@@ -280,6 +303,10 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
             .checked_add(trace_compression_count.try_into()?)
             .context("compression offset overflow")?;
     }
+    ensure!(
+        compression_offset as usize == compression_count,
+        "compression count mismatch"
+    );
     if timing {
         eprintln!(
             "  graph destinations: {:.3}s ({} routes, {} direct, {} public)",
@@ -368,10 +395,7 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
         .sum::<usize>();
     let public_cell =
         |index: usize| Cell::new(gate_slots + (index >> nu), index & ((1usize << nu) - 1));
-    let sha_endpoint_count = compressions
-        .len()
-        .checked_mul(8)
-        .context("SHA endpoint count overflow")?;
+    debug_assert_eq!(sha_endpoint_count, compressions.len() * 8);
     let endpoint_capacity = sha_endpoint_count
         .checked_add(public.len())
         .context("endpoint count overflow")?;
@@ -383,13 +407,13 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
     let mut active_endpoints = Vec::<u32>::new();
     for &(source, destination) in &direct_edges {
         let source_id = intern_endpoint_dense(
-            source,
+            endpoint_from_index(source, sha_endpoint_count),
             sha_endpoint_count,
             &mut endpoint_parent,
             &mut active_endpoints,
         );
         let destination_id = intern_endpoint_dense(
-            destination,
+            endpoint_from_index(destination, sha_endpoint_count),
             sha_endpoint_count,
             &mut endpoint_parent,
             &mut active_endpoints,
@@ -399,7 +423,7 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
     for rows in &route_rows {
         for invocation in rows {
             for input in invocation_inputs(&route_inputs, invocation) {
-                if let Some(source) = route_source(input) {
+                if let Some(source) = route_source(input, sha_endpoint_count) {
                     intern_endpoint_dense(
                         source,
                         sha_endpoint_count,
@@ -429,7 +453,7 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
     for rows in &route_rows {
         for invocation in rows {
             for input in invocation_inputs(&route_inputs, invocation) {
-                let Some(source) = route_source(input) else {
+                let Some(source) = route_source(input, sha_endpoint_count) else {
                     continue;
                 };
                 let source_id = endpoint_index(source, sha_endpoint_count);
@@ -444,32 +468,77 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
             }
         }
     }
-    let mut endpoint_groups = group_sizes
-        .into_iter()
-        .map(Vec::with_capacity)
-        .collect::<Vec<Vec<Cell>>>();
+    let output_only_count = route_rows
+        .iter()
+        .flatten()
+        .filter(|invocation| {
+            let destination_id =
+                endpoint_index(Endpoint::Sha(invocation.output), sha_endpoint_count);
+            endpoint_parent[destination_id] == u32::MAX
+        })
+        .count();
+    let mut group_class = vec![u32::MAX; group_sizes.len()];
+    let retained_group_count = group_sizes.iter().filter(|&&size| size > 1).count();
+    let class_count = output_only_count + retained_group_count;
+    let mut wire_offsets = Vec::with_capacity(class_count + 1);
+    wire_offsets.push(0u32);
+    for _ in 0..output_only_count {
+        wire_offsets.push(
+            wire_offsets
+                .last()
+                .unwrap()
+                .checked_add(2)
+                .context("wire offset overflow")?,
+        );
+    }
+    for (group, &size) in group_sizes.iter().enumerate() {
+        if size > 1 {
+            group_class[group] = (wire_offsets.len() - 1).try_into()?;
+            wire_offsets.push(
+                wire_offsets
+                    .last()
+                    .unwrap()
+                    .checked_add(size.try_into()?)
+                    .context("wire offset overflow")?,
+            );
+        }
+    }
+    let mut wire_cells = vec![0usize; *wire_offsets.last().unwrap() as usize];
+    let mut wire_cursors = wire_offsets[..class_count].to_vec();
+    let cell_index = |cell: Cell| (cell.slot << nu) | cell.row;
     for &index in &active_endpoints {
         let root = endpoint_parent[index as usize] as usize;
         let group = root_group[root] as usize;
-        endpoint_groups[group].push(endpoint_cell(
+        let class = group_class[group];
+        if class == u32::MAX {
+            continue;
+        }
+        let cursor = &mut wire_cursors[class as usize];
+        wire_cells[*cursor as usize] = cell_index(endpoint_cell(
             endpoint_from_index(index, sha_endpoint_count),
             &public_cell,
         ));
+        *cursor += 1;
     }
 
-    let mut wires = Vec::<Vec<Cell>>::new();
+    let mut output_class = 0usize;
     let mut route_slot_base = 8usize;
     for (route_type, rows) in route_rows.iter().enumerate() {
         for (row, invocation) in rows.iter().enumerate() {
             let inputs = invocation_inputs(&route_inputs, invocation);
             for (input_col, input) in inputs.iter().enumerate() {
-                let Some(source) = route_source(input) else {
+                let Some(source) = route_source(input, sha_endpoint_count) else {
                     continue;
                 };
                 let source_id = endpoint_index(source, sha_endpoint_count);
                 let root = endpoint_parent[source_id] as usize;
                 let group = root_group[root] as usize;
-                endpoint_groups[group].push(Cell::new(route_slot_base + input_col, row));
+                let class = group_class[group];
+                ensure!(class != u32::MAX, "route source has no wire class");
+                let cursor = &mut wire_cursors[class as usize];
+                wire_cells[*cursor as usize] =
+                    cell_index(Cell::new(route_slot_base + input_col, row));
+                *cursor += 1;
             }
             let destination = Endpoint::Sha(invocation.output);
             let output_cell = Cell::new(route_slot_base + inputs.len(), row);
@@ -477,19 +546,42 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
             if endpoint_parent[destination_id] != u32::MAX {
                 let root = endpoint_parent[destination_id] as usize;
                 let group = root_group[root] as usize;
-                endpoint_groups[group].push(output_cell);
+                let class = group_class[group];
+                ensure!(class != u32::MAX, "route output has no wire class");
+                let cursor = &mut wire_cursors[class as usize];
+                wire_cells[*cursor as usize] = cell_index(output_cell);
+                *cursor += 1;
             } else {
-                wires.push(vec![output_cell, endpoint_cell(destination, &public_cell)]);
+                let cursor = &mut wire_cursors[output_class];
+                wire_cells[*cursor as usize] = cell_index(output_cell);
+                wire_cells[*cursor as usize + 1] =
+                    cell_index(endpoint_cell(destination, &public_cell));
+                *cursor += 2;
+                output_class += 1;
             }
         }
         route_slot_base += registry.types()[route_type + 1].io_schema.len();
     }
-    wires.extend(endpoint_groups.into_iter().filter(|group| group.len() > 1));
+    ensure!(
+        output_class == output_only_count,
+        "output wire count mismatch"
+    );
+    ensure!(
+        wire_cursors
+            .iter()
+            .zip(wire_offsets.iter().skip(1))
+            .all(|(cursor, end)| cursor == end),
+        "wire class size mismatch"
+    );
+    let wires = WireClasses::from_flat(wire_offsets, wire_cells)
+        .map_err(|error| anyhow::anyhow!("invalid flat SHA routing wires: {error:?}"))?;
+    let circuit = Circuit::new_indexed(&registry, counts.clone(), public.len(), wires)
+        .map_err(|error| anyhow::anyhow!("invalid SHA routing circuit: {error:?}"))?;
     if timing {
         eprintln!(
             "  graph wiring: {:.3}s ({} classes, {} endpoints)",
             phase.elapsed().as_secs_f64(),
-            wires.len(),
+            circuit.wires().len(),
             active_endpoints.len(),
         );
         log_graph_memory("wiring");
@@ -501,7 +593,7 @@ fn compile_graph(traces: Vec<TraceResult>, compression_count: usize) -> Result<C
         r1cs,
         counts,
         public,
-        wires,
+        circuit,
         route_rows,
         route_inputs,
         route_gate_count,
@@ -533,11 +625,11 @@ fn endpoint_cell(endpoint: Endpoint, public_cell: impl Fn(usize) -> Cell) -> Cel
     }
 }
 
-fn route_source(input: &RouteInput) -> Option<Endpoint> {
-    match input {
-        RouteInput::Sha(word) => Some(Endpoint::Sha(*word)),
-        RouteInput::Public(index) => Some(Endpoint::Public(*index)),
-        RouteInput::PrivatePassthrough(_) => None,
+fn route_source(input: &RouteInput, sha_endpoint_count: usize) -> Option<Endpoint> {
+    if input.0 & PRIVATE_ROUTE_INPUT != 0 {
+        None
+    } else {
+        Some(endpoint_from_index(input.0, sha_endpoint_count))
     }
 }
 
@@ -546,6 +638,15 @@ fn endpoint_index(endpoint: Endpoint, sha_endpoint_count: usize) -> usize {
         Endpoint::Sha(word) => word.compression as usize * 8 + usize::from(word.word),
         Endpoint::Public(index) => sha_endpoint_count + index,
     }
+}
+
+fn packed_endpoint(endpoint: Endpoint, sha_endpoint_count: usize) -> Result<u32> {
+    let index = endpoint_index(endpoint, sha_endpoint_count);
+    ensure!(
+        index < PRIVATE_ROUTE_INPUT as usize,
+        "too many routing endpoints"
+    );
+    Ok(index.try_into()?)
 }
 
 fn endpoint_from_index(index: u32, sha_endpoint_count: usize) -> Endpoint {
@@ -695,18 +796,25 @@ fn finish_destination(
     destination: ShaWord,
     lanes: [Option<ByteBinding>; 16],
     public: &mut Vec<F128>,
-    direct_edges: &mut Vec<(Endpoint, Endpoint)>,
+    public_indices: &mut HashMap<F128, usize>,
+    direct_edges: &mut Vec<(u32, u32)>,
     route_specs: &mut Vec<(RouteTemplate, RouteInvocation)>,
     route_inputs: &mut Vec<RouteInput>,
+    sha_endpoint_count: usize,
 ) -> Result<()> {
     if let Some(source) = direct_source(&lanes) {
-        direct_edges.push((Endpoint::Sha(source), Endpoint::Sha(destination)));
+        direct_edges.push((
+            packed_endpoint(Endpoint::Sha(source), sha_endpoint_count)?,
+            packed_endpoint(Endpoint::Sha(destination), sha_endpoint_count)?,
+        ));
         return Ok(());
     }
     if let Some(value) = direct_constant(&lanes) {
-        let index = public.len();
-        public.push(value);
-        direct_edges.push((Endpoint::Public(index), Endpoint::Sha(destination)));
+        let index = intern_public(public, public_indices, value);
+        direct_edges.push((
+            packed_endpoint(Endpoint::Public(index), sha_endpoint_count)?,
+            packed_endpoint(Endpoint::Sha(destination), sha_endpoint_count)?,
+        ));
         return Ok(());
     }
 
@@ -726,7 +834,12 @@ fn finish_destination(
     let sources = &mut source_words[..source_count];
     sources.sort_unstable();
     let input_start: u32 = route_inputs.len().try_into()?;
-    route_inputs.extend(sources.iter().copied().map(RouteInput::Sha));
+    for &source in sources.iter() {
+        route_inputs.push(RouteInput(packed_endpoint(
+            Endpoint::Sha(source),
+            sha_endpoint_count,
+        )?));
+    }
     let constant_index = if lanes
         .iter()
         .any(|lane| matches!(lane, Some(ByteBinding::Constant(_))))
@@ -737,15 +850,19 @@ fn finish_destination(
                 bytes[lane] = *value;
             }
         }
-        let index = public.len();
-        public.push(f128_from_bytes(bytes));
-        route_inputs.push(RouteInput::Public(index));
+        let index = intern_public(public, public_indices, f128_from_bytes(bytes));
+        route_inputs.push(RouteInput(packed_endpoint(
+            Endpoint::Public(index),
+            sha_endpoint_count,
+        )?));
         Some(u8::try_from(route_inputs.len() - 1 - input_start as usize)?)
     } else {
         None
     };
     let passthrough = u8::try_from(route_inputs.len() - input_start as usize)?;
-    route_inputs.push(RouteInput::PrivatePassthrough(destination));
+    route_inputs.push(RouteInput(
+        packed_endpoint(Endpoint::Sha(destination), sha_endpoint_count)? | PRIVATE_ROUTE_INPUT,
+    ));
     let input_count = u8::try_from(route_inputs.len() - input_start as usize)?;
 
     let mut template_lanes = [0u8; 16];
@@ -780,13 +897,24 @@ fn finish_destination_in_order(
         std::collections::btree_map::IntoIter<ShaWord, [Option<ByteBinding>; 16]>,
     >,
     public: &mut Vec<F128>,
-    direct_edges: &mut Vec<(Endpoint, Endpoint)>,
+    public_indices: &mut HashMap<F128, usize>,
+    direct_edges: &mut Vec<(u32, u32)>,
     route_specs: &mut Vec<(RouteTemplate, RouteInvocation)>,
     route_inputs: &mut Vec<RouteInput>,
+    sha_endpoint_count: usize,
 ) -> Result<()> {
     while late.peek().is_some_and(|(word, _)| *word < destination) {
         let (word, lanes) = late.next().unwrap();
-        finish_destination(word, lanes, public, direct_edges, route_specs, route_inputs)?;
+        finish_destination(
+            word,
+            lanes,
+            public,
+            public_indices,
+            direct_edges,
+            route_specs,
+            route_inputs,
+            sha_endpoint_count,
+        )?;
     }
     ensure!(
         late.peek().is_none_or(|(word, _)| *word != destination),
@@ -796,10 +924,26 @@ fn finish_destination_in_order(
         destination,
         lanes,
         public,
+        public_indices,
         direct_edges,
         route_specs,
         route_inputs,
+        sha_endpoint_count,
     )
+}
+
+fn intern_public(
+    public: &mut Vec<F128>,
+    public_indices: &mut HashMap<F128, usize>,
+    value: F128,
+) -> usize {
+    if let Some(&index) = public_indices.get(&value) {
+        return index;
+    }
+    let index = public.len();
+    public.push(value);
+    public_indices.insert(value, index);
+    index
 }
 
 fn invocation_inputs<'a>(
@@ -895,6 +1039,23 @@ fn f128_from_bytes(bytes: [u8; 16]) -> F128 {
         u64::from_le_bytes(bytes[..8].try_into().unwrap()),
         u64::from_le_bytes(bytes[8..].try_into().unwrap()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_constants_are_interned_by_value() {
+        let mut public = Vec::new();
+        let mut indices = HashMap::new();
+        let a = F128::new(1, 2);
+        let b = F128::new(3, 4);
+        assert_eq!(intern_public(&mut public, &mut indices, a), 0);
+        assert_eq!(intern_public(&mut public, &mut indices, b), 1);
+        assert_eq!(intern_public(&mut public, &mut indices, a), 0);
+        assert_eq!(public, vec![a, b]);
+    }
 }
 
 fn batch_major_lincheck_stripe(z: &[F128], capacity: usize, count: usize, k: usize) -> Vec<u8> {
