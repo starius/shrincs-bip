@@ -493,6 +493,36 @@ peak RSS. It was byte-for-byte identical to the proof generated before the
 verifier changes. A fresh 64-spend prove/verify round trip produced a
 174,176-byte proof in 0.98 seconds and verified it in 0.17 seconds.
 
+### Verifier memory optimization
+
+Phase-level RSS measurements showed that byte-level SHA routing constraints
+and millions of small wire-class allocations, rather than cryptographic proof
+verification, dominated verifier memory. The verifier was changed to:
+
+- consume traces while compiling the graph instead of retaining and copying
+  them;
+- store each byte constraint in two packed 32-bit words;
+- consume the graph when constructing the verifier circuit, dropping
+  prover-only compression and routing data;
+- use one bit per padded circuit cell for duplicate detection instead of one
+  `u32` owner;
+- allocate each wire class at its exact final size; and
+- verify proof batches sequentially by default, releasing allocator and Flock
+  scratch state between batches. Set `FLOCKROOT_VERIFY_PARALLEL_BATCHES=1` to
+  retain parallel batch verification.
+
+Three 9,500-spend runs in each mode produced the following results:
+
+| Batch verification | Times | Median | Peak RSS |
+|---|---|---:|---:|
+| Sequential | 11.712, 11.779, 11.869 s | 11.779 s | 3.88-3.92 GiB |
+| Parallel | 10.047, 10.190, 10.090 s | 10.090 s | 4.24-4.47 GiB |
+
+Both modes verified the existing 731,250-byte full proof with unchanged
+circuit and public digests. A newly generated 64-spend proof was byte-for-byte
+identical to the previous artifact: 174,176 bytes with SHA-256
+`caadfd262bbe767e588bfce37a4839e70162c5f9dfbfd7745326e76b1d19f33a`.
+
 Caching a complete circuit was considered but not used. Its topology depends
 on the block's SHRINCS metadata and Taproot paths, so it would only avoid work
 when verifying the same block again. A padded universal circuit would also
