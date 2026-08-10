@@ -488,8 +488,10 @@ changed without changing the circuit digest, proof bytes, or proved relation:
 
 Three full 9,500-spend verification runs took 11.50, 11.42, and 11.41 seconds.
 Peak verifier RSS was about 9.0 GiB, down from about 20.0 GiB. The proof remains
-731,250 bytes. A fresh 64-spend prove/verify round trip produced a 174,176-byte
-proof in 0.98 seconds and verified it in 0.17 seconds.
+731,250 bytes. Regenerating the full proof took 107.7 seconds with 166.5 GiB
+peak RSS. It was byte-for-byte identical to the proof generated before the
+verifier changes. A fresh 64-spend prove/verify round trip produced a
+174,176-byte proof in 0.98 seconds and verified it in 0.17 seconds.
 
 Caching a complete circuit was considered but not used. Its topology depends
 on the block's SHRINCS metadata and Taproot paths, so it would only avoid work
