@@ -425,6 +425,48 @@ together. Packing those bytes without proving their extraction and routing
 would be unsound. Removing this remaining factor requires a specialized
 byte-routing or copy argument; it is not a serialization-only change.
 
+### Stock SHA-256 circuit with packed routing
+
+The remaining bridge was replaced with Flock's stock `2^15`-bit SHA-256
+circuit. Whole aligned 128-bit words use circuit copy constraints. Mixed words
+use small routing gates which assemble the required bytes while leaving other
+bytes private. SHA checks, route checks, wiring, and the PCS opening are in one
+jagged-union circuit proof.
+
+The final 9,500-spend run had 2,498,500 SHA-256 compressions and used two
+batches. The larger batch contained 2,096,893 compressions and 4,216,849
+routing gates at dense `m=36`; the smaller batch used dense `m=34`.
+
+| Measurement | Generic `2^16` bridge | Stock `2^15` SHA + routing |
+|---|---:|---:|
+| Complete proof | 747,013 B | 731,250 B |
+| Proving | 136.5 s | 142.6 s |
+| Verification | 24.7 s | 60.1 s |
+| Peak prover RSS | 218.7 GiB | 167.1 GiB |
+| Temporary disk | 0 | 0 |
+
+The exact new proof contents are:
+
+| Component | Bytes |
+|---|---:|
+| Public authorization/path data | 11,886 |
+| SHRINCS metadata | 172,210 |
+| Commitments | 138 |
+| Zerocheck | 6,160 |
+| Lincheck | 2,720 |
+| Circuit wiring | 29,104 |
+| PCS openings | 509,008 |
+| Framing | 24 |
+| Complete proof | 731,250 |
+
+The narrower SHA relation reduced the PCS openings by 42,976 bytes and peak
+memory by 51.6 GiB. The explicit routing circuit added 27,200 bytes relative
+to the old sparse wiring proof, so the net proof reduction is 15,763 bytes.
+It also made the verifier rebuild and check a large explicit wiring graph,
+which accounts for the verification regression. In-place witness generation
+removes staging copies, and the scratch allocator is cleared between the two
+independent batches; the later PCS phases still dominate peak memory.
+
 ## Block-template updates
 
 Trace generation is cached by SHRINCS authorization. In a 64-spend probe, a
@@ -575,18 +617,17 @@ proof SHA256:        bd9f7206e05d0dd0f1bd5378210080c825556d4d384912a69cd78e99777
 
 ## Limitations
 
-- Full-block proving still requires high-end hardware. The fastest measured
-  mode needs 218.7 GiB peak RSS. The two-batch spill/recompute mode lowers this
-  to 134.7 GiB at the cost of 84.0 GiB temporary disk and about 23 minutes.
-  The smallest proof took 39 minutes, 248.7 GiB peak RSS including mapped file
-  pages, and 168.0 GiB temporary disk.
+- Full-block proving still requires high-end hardware. The stock-SHA routing
+  proof took 142.6 seconds and 167.1 GiB peak RSS without temporary disk.
+  Earlier spill/recompute work lowered memory to 134.7 GiB at the cost of
+  84.0 GiB temporary disk and about 23 minutes.
 - Bounded batches reduce padded computation but add another PCS proof. The
   measured two-batch proof does not fit with all 9,500 spends in the previous
   near-limit Bitcoin block; use a compact monolithic proof when block space is
   the constraint.
-- The generic hash-graph bridge uses a `2^16`-bit block, twice the width of
-  Flock's fixed SHA-256 circuit. A sound reduction needs a byte-routing or copy
-  argument that is not implemented here.
+- The stock `2^15` SHA circuit is now used. Its byte-routing gates and explicit
+  circuit wiring save proof space and memory, but increase verification from
+  24.7 to 60.1 seconds in the full-block run.
 - The proof is global. Changing the Flockroot transaction set requires a new
   proof; cached traces do not materially reduce that cost.
 - Spill files are automatically removed on normal completion, but an
