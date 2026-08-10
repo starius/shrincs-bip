@@ -310,6 +310,105 @@ There is no EC gadget, exact-multiplication GKR, scalar aggregate, or public
 array of hidden tweaks in these proofs. The 32-byte explicit tweak is carried
 once per key-spend witness instead.
 
+### Compact encoding and bounded batches
+
+The optimized proof format makes the public linear data compact:
+
+- Taproot path directions are packed as bits, with one depth byte per spend.
+- Stateful and stateless metadata tags are packed as bits.
+- A stateful leaf index uses only as many bytes as its tree depth requires.
+- The stateful grinding counter is private. The circuit still proves that it
+  produces the public grinding digest.
+
+The prover can also split at authorization boundaries before the number of
+real compressions crosses a configured limit. The default limit is `2^21`.
+For 9,500 spends this produces these two batches:
+
+| Batch | Spends | Real compressions | Padded slots | Circuit |
+|---:|---:|---:|---:|---:|
+| 0 | 7,973 | 2,096,893 | 2,097,152 | `m = 37` |
+| 1 | 1,527 | 401,607 | 524,288 | `m = 35` |
+| Total | 9,500 | 2,498,500 | 2,621,440 | - |
+
+The old monolithic circuit padded the same 2,498,500 compressions to 4,194,304
+slots at `m = 38`. Bounded batches therefore remove 37.5% of the padded slots,
+but each batch needs its own commitment, checks, and PCS opening.
+
+The following measurements used the same 9,500 independent authorizations on
+an N2 high-memory machine with 32 vCPUs and 251 GiB RAM. Rayon was limited to
+22 threads. The proof used the Flock `Slim` profile and code compiled with
+`-C target-cpu=native`. Small probes found that the `Fast` profile was about
+20% faster but made the proof nearly twice as large, so it was not used for
+the full workload.
+
+| Metric | Two-batch in-memory | Two-batch spill/recompute |
+|---|---:|---:|
+| Complete proof | 747,013 B | 747,013 B |
+| Prove | 136.541 s | 1,371.963 s |
+| Verify | 24.749 s | 24.869 s |
+| Peak RSS | 229,323,180 KiB | 141,246,780 KiB |
+| Peak temporary disk | 757,760 B | 90,202,796,032 B |
+
+The two modes produced byte-for-byte identical proofs. The fast in-memory run
+proved 18,299 logical SHA-256 compressions per second. The spill mode discards
+PCS prover data after commitment, computes and spills the constraint tables
+separately, and later recomputes the PCS data for opening. Its temporary files
+were removed after the proof completed.
+
+For minimum proof size, the prover was run with one `m = 38` batch and the
+spill/recompute mode:
+
+| Metric | Compact monolithic proof |
+|---|---:|
+| Complete proof | 491,300 B |
+| Prove | 2,340.916 s |
+| Verify | 28.732 s |
+| Peak RSS | 260,747,592 KiB |
+| Peak temporary disk | 180,389,232,640 B |
+
+This proof is 204,271 bytes, or 29.4%, smaller than the previous 695,571-byte
+proof. Substituting it into the earlier 9,500-spend block reduces the block
+weight from 3,969,472 WU to 3,765,201 WU. The peak RSS includes file-backed
+mapped pages; no swap was used, and all spill files were removed after proving.
+
+The compact public sections changed as follows:
+
+| Component | Previous | Compact, two batches | Compact, monolithic |
+|---|---:|---:|---:|
+| Public authorization/path data | 95,008 B | 11,886 B | 11,886 B |
+| SHRINCS metadata | 294,508 B | 172,210 B | 172,199 B |
+| Total | 389,516 B | 184,096 B | 184,085 B |
+
+The monolithic encoding saves 205,431 bytes, or 52.7%, in those sections. The
+second PCS opening and checks add more than this saving, so the fast two-batch
+proof is 51,442 bytes larger than the previous monolithic proof. Substituting
+it into the earlier 9,500-spend block would raise its weight from 3,969,472 WU
+to 4,020,914 WU, above Bitcoin's 4,000,000-WU limit. A prover-only
+`FLOCKROOT_MAX_BATCH_COMPRESSIONS` setting permits a monolithic compact proof
+when minimum proof size is more important than padded work and prover
+resources.
+
+The exact optimized proof contents are:
+
+| Component | Two batches | Monolithic |
+|---|---:|---:|
+| Public authorization/path data | 11,886 B | 11,886 B |
+| SHRINCS metadata | 172,210 B | 172,199 B |
+| Commitment | 130 B | 65 B |
+| Zerocheck | 6,160 B | 3,144 B |
+| Lincheck | 2,720 B | 1,360 B |
+| Wiring | 1,904 B | 1,016 B |
+| PCS opening | 551,984 B | 301,616 B |
+| Framing | 19 B | 14 B |
+| Complete proof | 747,013 B | 491,300 B |
+
+The generic SHRINCS hash-graph bridge still uses a `2^16`-bit block while
+Flock's fixed SHA-256 circuit uses `2^15`. The bridge exposes the input state,
+message block, and output state so arbitrary SHRINCS hash calls can be wired
+together. Packing those bytes without proving their extraction and routing
+would be unsound. Removing this remaining factor requires a specialized
+byte-routing or copy argument; it is not a serialization-only change.
+
 ## Block-template updates
 
 Trace generation is cached by SHRINCS authorization. In a 64-spend probe, a
@@ -336,6 +435,20 @@ The full-block artifacts were copied locally to:
 
 ```text
 /home/user/flockroot-full-rust-9500
+```
+
+The optimized Flock-only proof artifacts and measurements are in:
+
+```text
+/home/user/flockroot-optimized-9500
+```
+
+This directory contains the two-batch in-memory proof, the byte-identical
+two-batch spill/recompute measurements, and the compact monolithic proof.
+
+```text
+two-batch proof SHA256:  6a9d86f71a7173f95c6ca7e51838ee0d6877b26e3347e246d90dc5cb9fc66678
+monolithic proof SHA256: bcab9658fb8c0696bc0f8d1057b802d3b82b07de2c6c2759ac2f82f0f69de91b
 ```
 
 Earlier artifacts remain on `large`:
@@ -388,6 +501,13 @@ proof SHA256:        bd9f7206e05d0dd0f1bd5378210080c825556d4d384912a69cd78e99777
 | `c9ecdb0` | Add disk-backed block proving mode |
 | `87e1f6e` | Cache traces and reuse disk-backed witnesses |
 | `b20a6d2` | Replace the block-scale Python harness with Rust |
+| `a816d14` | Report individual prover phase timings |
+| `9bfd111` | Compact block proof metadata and path directions |
+| `c4b7816` | Split block proofs to avoid large padding jumps |
+| `30438e4` | Keep stateful grinding counters private |
+| `ad6affb` | Add the PCS recompute/spill prover mode |
+| `e335f21` | Report exact compact proof component sizes |
+| `e4c2a81` | Make the prover batch limit configurable |
 
 `/home/user/flock-secp`:
 
@@ -422,14 +542,26 @@ proof SHA256:        bd9f7206e05d0dd0f1bd5378210080c825556d4d384912a69cd78e99777
   vector.
 - The low-memory and prior implementations produce identical 64- and
   512-spend proof bytes.
+- The optimized in-memory and spill/recompute modes produce identical
+  9,500-spend proof bytes, and both pass standalone verification.
 - The spill-storage and separate-constraint builders have regression tests.
 - All non-ignored Flockroot application tests pass in the final Nix release
   build, including the three Rust signer tests.
 
 ## Limitations
 
-- Full-block proving requires high-end hardware in the current prototype:
-  about 19 minutes, 169 GiB observed RSS, and 265 GiB of temporary storage.
+- Full-block proving still requires high-end hardware. The fastest measured
+  mode needs 218.7 GiB peak RSS. The two-batch spill/recompute mode lowers this
+  to 134.7 GiB at the cost of 84.0 GiB temporary disk and about 23 minutes.
+  The smallest proof took 39 minutes, 248.7 GiB peak RSS including mapped file
+  pages, and 168.0 GiB temporary disk.
+- Bounded batches reduce padded computation but add another PCS proof. The
+  measured two-batch proof does not fit with all 9,500 spends in the previous
+  near-limit Bitcoin block; use a compact monolithic proof when block space is
+  the constraint.
+- The generic hash-graph bridge uses a `2^16`-bit block, twice the width of
+  Flock's fixed SHA-256 circuit. A sound reduction needs a byte-routing or copy
+  argument that is not implemented here.
 - The proof is global. Changing the Flockroot transaction set requires a new
   proof; cached traces do not materially reduce that cost.
 - Spill files are automatically removed on normal completion, but an
@@ -461,6 +593,8 @@ Run the all-Rust workload against the modified Core binaries:
 
 ```sh
 FLOCKROOT_SPILL_DIR=/mnt/flock-spill/prover \
+FLOCKROOT_RECOMPUTE_PCS=1 \
+FLOCKROOT_MAX_BATCH_COMPRESSIONS=4294967295 \
 FLOCKROOT_TRACE_CACHE_DIR=/mnt/flock-spill/trace-cache \
 /tmp/codex-flockroot/flockroot-explicit-result/bin/flockroot-regtest \
   --bitcoind /home/user/bitcoin/flock/build/bin/bitcoind \
@@ -476,6 +610,8 @@ The smaller Core functional regression is:
 ```
 
 It can still use the Python implementation for cross-checking, but it is not
-used for block-scale key generation, signing, or benchmarking. Set
-`FLOCKROOT_SPILL_DIR` to a filesystem with at least 300 GiB free for the
-9,500-spend run.
+used for block-scale key generation, signing, or benchmarking. The prover-only
+`FLOCKROOT_MAX_BATCH_COMPRESSIONS` setting above selects one compact `m = 38`
+batch. Omit it to use the default `2^21` compression limit. Set
+`FLOCKROOT_SPILL_DIR` to a filesystem with at least 200 GiB free for the
+monolithic 9,500-spend run.
